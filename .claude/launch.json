@@ -1,0 +1,31 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "microphony",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "tools/serve.py",
+        "8137"
+      ],
+      "port": 8137
+    },
+    {
+      "name": "microphony-alt",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "tools/serve.py",
+        "8138"
+      ],
+      "port": 8138
+    },
+    {
+      "name": "microphony-2",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "tools/serve.py"
+      ],
+      "port": 8141
+    }
+  ]
+}

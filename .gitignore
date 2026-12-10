@@ -1,0 +1,16 @@
+# macOS / 맥 파일 시스템 부산물
+.DS_Store
+
+# local Claude Code settings (machine-specific, may hold permissions) / 로컬 Claude Code 설정
+.claude/settings.local.json
+
+# Python caches of tools/ / 파이썬 캐시
+__pycache__/
+*.pyc
+
+# scratch backups; history lives in git / 임시 백업 (이력은 git에)
+.backup/
+
+# local notes, kept out of the repository / 저장소에 넣지 않는 로컬 문서
+TODO.md
+docs/CROSS_PROJECT.md

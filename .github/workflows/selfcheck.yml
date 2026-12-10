@@ -1,0 +1,20 @@
+# Runs the app's own self-checks (index.html?selfcheck) in headless Chrome on every push and pull request.
+# The same command works locally: python3 tools/selfcheck.py
+# 모든 push·PR에서 헤드리스 Chrome으로 자기 점검 실행. 로컬에서도 같은 명령.
+name: self-check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  selfcheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the self-checks in headless Chrome
+        run: python3 tools/selfcheck.py --timeout 600
