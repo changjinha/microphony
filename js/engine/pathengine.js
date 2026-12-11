@@ -18,16 +18,37 @@
 import { TRAJECTORY_RATE } from '../core/scene.js';
 import { convolve, convolveMulti } from '../dsp/fft.js';
 import { SINC_HALF, SINC_PHASES, SINC_TAPS, getSincTable } from '../dsp/kernels.js';
+import { pathStrength } from './basis.js';
 import { allocPaths } from './listener.js';
 
 const PAD = 32;
 
 /**
+ * The direct sound of a path list: the path that arrives first among those that sound (any gain not 0) within
+ * maxDelay; −1 when none does. Used by the passthrough (engine/render.js), which replaces part of it by the signal.
+ * One path only: near a focus of a sphere factor, where an arrival is carried by a pair of sub-paths
+ * (engine/focus.js), the second one is not counted as direct.
+ * 직접음: 소리가 나는 경로 가운데 가장 먼저 도착하는 것 (없으면 −1). 구면 초점 근처의 부분 경로 쌍은 앞의 하나만.
+ */
+export function directPath(P, K, maxDelay = Infinity) {
+  let best = -1, bd = Infinity;
+  for (let i = 0; i < P.count; i++) {
+    const d = P.delay[i];
+    if (d > maxDelay || d >= bd) continue;
+    let live = false;
+    for (let k = 0; k < K; k++) if (P.gain[i * K + k] !== 0) { live = true; break; }
+    if (live) { best = i; bd = d; }
+  }
+  return best;
+}
+
+/**
  * Impulse response of one fixed source. Returns { channels: [L, R], paths, used } — `channels` start at listener
  * time 0 (all latencies removed); paths later than maxDelay seconds are left out.
- * 고정 음원 하나의 임펄스 응답.
+ * `direct`: the factor on the direct path (directPath; 1 = as it is, 0 = left out); `directOnly`: the other paths
+ * are left out. 고정 음원 하나의 임펄스 응답. direct = 직접음에 곱할 값, directOnly = 직접음만.
  */
-export function staticIR(provider, basis, tr, srcPos, maxDelay = Infinity) {
+export function staticIR(provider, basis, tr, srcPos, maxDelay = Infinity, { direct = 1, directOnly = false } = {}) {
   const sr = basis.sampleRate;
   const K = basis.K;
   const P = provider.evaluate(srcPos, allocPaths(provider.count, K));
@@ -40,13 +61,19 @@ export function staticIR(provider, basis, tr, srcPos, maxDelay = Infinity) {
   const W = new Float32Array(tr.buses);
   const D = new Float32Array(tr.groups);
   const per = tr.per;
+  const touched = new Uint8Array(K); // kernels that receive any path: the others need no convolution / 경로가 닿은 커널만 합성곱
+  const dIdx = direct !== 1 || directOnly ? directPath(P, K, maxDelay) : -1;
   for (let i = 0; i < P.count; i++) {
     const d0 = P.delay[i];
     if (d0 > maxDelay) continue;
+    if (directOnly && i !== dIdx) continue;
+    const scale = i === dIdx ? direct : 1;
+    if (scale === 0) continue;
     tr.project(P.dir[i * 3], P.dir[i * 3 + 1], P.dir[i * 3 + 2], W, D);
     for (let k = 0; k < K; k++) {
-      const g = P.gain[i * K + k];
+      const g = scale * P.gain[i * K + k];
       if (g === 0) continue;
+      touched[k] = 1;
       for (let grp = 0; grp < tr.groups; grp++) {
         let d = d0 * sr - basis.shift[k] + D[grp];
         if (d < 0) d = 0;
@@ -67,6 +94,7 @@ export function staticIR(provider, basis, tr, srcPos, maxDelay = Infinity) {
   for (let b = 0; b < tr.buses; b++) {
     const acc = new Float32Array(len + maxKern - 1);
     for (let k = 0; k < K; k++) {
+      if (!touched[k]) continue;
       const kern = basis.kernels[k];
       if (kern.length === 1) { const g = kern[0]; const src = h[k][b]; for (let i = 0; i < len; i++) acc[i] += g * src[i]; } else { const y = convolve(h[k][b], kern); for (let i = 0; i < y.length; i++) acc[i] += y[i]; }
     }
@@ -91,8 +119,13 @@ const OVERSAMPLE = 4;
  * @param o.buses     Float32Array per translation bus (bus index n = listener sample n − tr.latency)
  * @param o.budget    keep only this many strongest paths (0 = all)
  * @param o.maxDelay  seconds; paths longer than this are left out
+ * @param o.direct    'all' (default), 'skip' (leave the direct path out) or 'only' (the direct path alone). The direct
+ *                    path is chosen again for every trajectory segment (directPath at its start, else at its end): when
+ *                    another path becomes the first to arrive, the choice jumps to it there (the two arrive together
+ *                    at that moment, but their gains and directions may differ).
+ *                    직접음 처리: 구간마다 다시 고름. 다른 경로가 먼저 도착하게 되면 그 자리에서 넘어감.
  */
-export function renderMoving({ x, x0, tEmit0, posAt, provider, basis, tr, buses, gain = 1, budget = 0, interp = 'cubic', maxDelay = Infinity, onProgress }) {
+export function renderMoving({ x, x0, tEmit0, posAt, provider, basis, tr, buses, gain = 1, budget = 0, interp = 'cubic', maxDelay = Infinity, direct = 'all', onProgress }) {
   const sr = basis.sampleRate;
   const K = basis.K;
   const { shift, modes, bands } = basis;
@@ -139,7 +172,7 @@ export function renderMoving({ x, x0, tEmit0, posAt, provider, basis, tr, buses,
   if (budget > 0 && provider.count > budget) {
     evalAt(E / 2, Pa);
     const strength = new Float32Array(provider.count);
-    for (let i = 0; i < provider.count; i++) { let v = 0; for (let k = 0; k < K; k += modes) v += Math.abs(Pa.gain[i * K + k]); strength[i] = v; }
+    for (let i = 0; i < provider.count; i++) strength[i] = pathStrength(basis, Pa.gain, i * K);
     sel = Int32Array.from(Array.from({ length: provider.count }, (_, i) => i).sort((a, b) => strength[b] - strength[a]).slice(0, budget)).sort();
   }
   const nSel = sel ? sel.length : provider.count;
@@ -154,11 +187,19 @@ export function renderMoving({ x, x0, tEmit0, posAt, provider, basis, tr, buses,
   const HO = H * OS;
 
   evalAt(eOff, Pa);
+  const only = direct === 'only', skip = direct === 'skip';
+  const one = new Int32Array(1);
   for (let seg = 0; seg < nSeg; seg++) {
     const e0 = eOff + seg * H;
     evalAt(e0 + H, Pb);
-    for (let s = 0; s < nSel; s++) {
-      const i = sel ? sel[s] : s;
+    let dIdx = -1;
+    if (only || skip) { dIdx = directPath(Pa, K, maxDelay); if (dIdx < 0) dIdx = directPath(Pb, K, maxDelay); }
+    if (only) one[0] = dIdx;
+    const list = only ? (dIdx < 0 ? null : one) : sel;
+    const nList = only ? (dIdx < 0 ? 0 : 1) : nSel;
+    for (let s = 0; s < nList; s++) {
+      const i = list ? list[s] : s;
+      if (skip && i === dIdx) continue;
       if (Pa.delay[i] > maxDelay && Pb.delay[i] > maxDelay) continue; // beyond the longest path, as for a fixed source / 고정 음원과 같은 기준
       const gOff = i * K;
       // A path that is silent at one end of the segment (it is being born or dying there) has no meaningful delay or

@@ -26,6 +26,15 @@
         "tools/serve.py"
       ],
       "port": 8141
+    },
+    {
+      "name": "microphony-9000",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "tools/serve.py",
+        "9000"
+      ],
+      "port": 9000
     }
   ]
 }

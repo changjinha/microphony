@@ -28,7 +28,7 @@
  * 진폭은 기하 음향의 첫 항이며 비교할 정확한 해가 없음. 경로 쌍이 생기는 곳(J = 0)에서는 발산하므로 하한을 둠.
  */
 
-import { MIN_DISTANCE, pathGains } from './basis.js';
+import { MIN_DISTANCE, pathGains, turnPath } from './basis.js';
 
 const sinc = (x) => (Math.abs(x) < 1e-4 ? 1 - (x * x) / 6 : Math.sin(x) / x);
 const vee = (x) => (Math.abs(x) < 1e-3 ? 2 / 3 - (2 * x * x) / 15 : (1 - Math.sin(2 * x) / (2 * x)) / (x * x)); // (1 − sin 2x / 2x)/x²
@@ -119,7 +119,7 @@ export function nilDistance(R, p, q) {
 export function makeNilProvider(scene, basis, { maxDist = Infinity, maxPaths = 400000 } = {}) {
   const { world, listener } = scene;
   const tau = 1 / (2 * world.geometry.radius);
-  const c = basis.c, K = basis.K, bands = basis.bands;
+  const c = basis.c, K = basis.K;
   // an extra path has ψ > kπ and ψ ≤ τz ≤ τ·(its length) / 추가 경로의 조건
   const pairs = Math.max(0, Math.min(Math.floor((maxPaths - 1) / 2), 200, Number.isFinite(maxDist) ? Math.floor((tau * maxDist) / Math.PI) : 4));
   const count = 1 + 2 * pairs;
@@ -138,8 +138,8 @@ export function makeNilProvider(scene, basis, { maxDist = Infinity, maxPaths = 4
         P.delay[i] = L / c;
         const f = rows[o + 5] ? L / Math.sqrt(Math.max(Math.abs(rows[o + 4]), MIN_DISTANCE * L)) : 0;
         // path i has passed i focal lines: factor (−i)^i / i번 경로는 초점선을 i번 지남
-        pathGains(basis, L, i & 2 ? -f : f, P.gain, i * K);
-        if (i & 1) for (let b = 0; b < bands; b++) { P.gain[i * K + b * 2 + 1] = P.gain[i * K + b * 2]; P.gain[i * K + b * 2] = 0; }
+        pathGains(basis, L, f, P.gain, i * K);
+        turnPath(basis, P.gain, i * K, i);
         P.dir[i * 3] = rows[o + 1]; P.dir[i * 3 + 1] = rows[o + 2]; P.dir[i * 3 + 2] = rows[o + 3];
       }
       return P;

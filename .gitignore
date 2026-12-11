@@ -14,3 +14,11 @@ __pycache__/
 # local notes, kept out of the repository / 저장소에 넣지 않는 로컬 문서
 TODO.md
 docs/CROSS_PROJECT.md
+
+# rendered audio and video (large WAV / MP4 files) / 렌더한 소리·영상 (큰 WAV·MP4 파일)
+renders/
+
+# Islands 11 work (scenes, the script that writes them, guides): local only / Islands 11 작업물 (장면·생성 스크립트·설명문): 로컬 전용
+example/islands11*
+tools/islands11.py
+docs/Islands11*

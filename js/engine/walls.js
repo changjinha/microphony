@@ -17,11 +17,12 @@
  * 빠진 것: 모서리를 돌아 들어가는 소리(회절). 가림판 뒤로 가면 소리가 단번에 끊김.
  */
 
+import { wallReflection } from '../core/media.js';
 import { extraDims } from '../core/scene.js';
 import { MIN_DISTANCE, pathGains } from './basis.js';
 
 /** Plane, outline in two coordinates, and reflection factor of each wall. / 벽마다 평면, 2차원 윤곽, 반사 계수 */
-export function prepareWalls(shape) {
+export function prepareWalls(shape, medium) {
   const out = [];
   for (const w of shape.walls || []) {
     const pts = w.points;
@@ -42,7 +43,8 @@ export function prepareWalls(shape) {
     out.push({
       n, d: n[0] * c[0] + n[1] * c[1] + n[2] * c[2], u, v, pts,
       poly: Float64Array.from(pts.flatMap((p) => [p[u], p[v]])),
-      factor: (w.soft ? -1 : 1) * Math.sqrt(1 - Math.min(1, Math.max(0, absorption))),
+      // soft: the ideal inverting wall; otherwise × R of the wall's material when it has one (core/media.js) / 재질이 있으면 임피던스 반사 계수를 곱함
+      factor: (w.soft ? -1 : (medium && wallReflection(w.material ?? shape.material, medium)) ?? 1) * Math.sqrt(1 - Math.min(1, Math.max(0, absorption))),
     });
   }
   return out;
@@ -76,7 +78,7 @@ function blocked(walls, a, b, skipA, skipB) {
 export function makeWallsProvider(scene, basis, { maxDist = Infinity, maxPaths = 400000 } = {}) {
   const { world, listener } = scene;
   if (listener.type !== 'point') throw new Error('polygon walls: use the point listener');
-  const walls = prepareWalls(world.shape);
+  const walls = prepareWalls(world.shape, world.medium);
   const c = basis.c, K = basis.K, nExtra = extraDims(basis.n);
   const lis = listener.position;
   const cap = Math.min(maxPaths, 60000);
@@ -159,6 +161,8 @@ export function wallPresets(shape) {
     hexagon: extrude(ring(6), c),
     screen: [...extrude([[0, 0], [a, 0], [a, b], [0, b]], c), wall([r(a / 2), r(b * 0.25), 0], [r(a / 2), r(b * 0.75), 0], [r(a / 2), r(b * 0.75), r(c * 0.8)], [r(a / 2), r(b * 0.25), r(c * 0.8)])],
     panel: [wall([0, r(-b / 2), 0], [0, r(b / 2), 0], [0, r(b / 2), c], [0, r(-b / 2), c])],
+    // a pool: concrete sides and floor, and the top is the surface — air above (in water it inverts; in air it is no wall at all) / 수영장: 윗면은 수면
+    pool: extrude([[0, 0], [a, 0], [a, b], [0, b]], c).map((w, i) => ({ ...w, material: i === 5 ? 'air' : 'concrete' })),
     corner: [wall([0, 0, 0], [a, 0, 0], [a, 0, c], [0, 0, c]), wall([0, 0, 0], [0, b, 0], [0, b, c], [0, 0, c]), wall([0, 0, 0], [a, 0, 0], [a, b, 0], [0, b, 0])],
   };
 }

@@ -16,6 +16,7 @@
  *          wall comes out by itself: the image across a wall is as far from it as the source).
  */
 
+import { wallReflection } from '../core/media.js';
 import { extraDims } from '../core/scene.js';
 import { MIN_DISTANCE, pathGains } from './basis.js';
 import { isCurved, makeCurvedProvider } from './geometry.js';
@@ -77,7 +78,8 @@ export function makeProvider(scene, basis, { maxDist = Infinity, maxPaths = 4000
   let shapeDef = makeShape(shape);
   const c = basis.c;
   const K = basis.K;
-  const beta = shapeDef.walls ? Math.sqrt(1 - world.shape.wallAbsorption) : 1;
+  const betaSoft = shapeDef.walls ? Math.sqrt(1 - world.shape.wallAbsorption) : 1;
+  const beta = betaSoft * (wallReflection(world.shape.material, world.medium) ?? 1); // hard walls of a material: × R (core/media.js) / 재질이 있는 단단한 벽
   const nExtra = extraDims(basis.n);
   const lis = shapeDef.wrap(listener.position, true);
   const notes = [];
@@ -97,7 +99,7 @@ export function makeProvider(scene, basis, { maxDist = Infinity, maxPaths = 4000
     const nImg = cells.length / 3;
     const count = patches.n * nImg;
     const refl = new Float64Array(nImg);
-    for (let m = 0; m < nImg; m++) refl[m] = shapeDef.factor(cells[m * 3], cells[m * 3 + 1], cells[m * 3 + 2], beta);
+    for (let m = 0; m < nImg; m++) refl[m] = shapeDef.factor(cells[m * 3], cells[m * 3 + 1], cells[m * 3 + 2], beta, betaSoft);
     return {
       count, K, notes, kind: 'wall', patches: patches.n, images: nImg,
       evaluate(srcIn, P) {
@@ -124,7 +126,7 @@ export function makeProvider(scene, basis, { maxDist = Infinity, maxPaths = 4000
 
   const count = cells.length / 3;
   const refl = new Float64Array(count);
-  for (let m = 0; m < count; m++) refl[m] = shapeDef.factor(cells[m * 3], cells[m * 3 + 1], cells[m * 3 + 2], beta);
+  for (let m = 0; m < count; m++) refl[m] = shapeDef.factor(cells[m * 3], cells[m * 3 + 1], cells[m * 3 + 2], beta, betaSoft);
   return {
     count, K, notes, kind: 'point', images: count,
     evaluate(srcIn, P) {

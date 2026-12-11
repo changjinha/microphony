@@ -26,9 +26,9 @@ const niceStep = (span, target) => { const raw = span / target; const p = Math.p
 
 export const COLOURS = COL;
 
-export function createMonitor({ top, graph, getState, getTime, onMoveSource, onMoveListener, onYaw, onSelect, onDragEnd, onViewChange }) {
+export function createMonitor({ top, graph, getState, getTime, onMoveSource, onMoveListener, onYaw, onSelect, onDragEnd, onViewChange, onCamera }) {
   // the 3-D viewport (ui/viewport.js) / 3차원 뷰포트
-  const viewport = createViewport({ canvas: top, getState, getCursor: () => cursor, getTime, onMoveSource, onMoveListener, onYaw, onSelect, onDragEnd, onViewChange });
+  const viewport = createViewport({ canvas: top, getState, getCursor: () => cursor, getTime, onMoveSource, onMoveListener, onYaw, onSelect, onDragEnd, onViewChange, onCamera });
   const drawTop = () => viewport.draw();
   let graphMode = 'ir';
   let graphScale = 'db';
@@ -155,13 +155,16 @@ export function createMonitor({ top, graph, getState, getTime, onMoveSource, onM
   return {
     draw() { drawTop(); drawGraph(); },
     drawTop, drawGraph, fit: () => viewport.fit(),
-    setView: (name) => viewport.setView(name), camera: () => viewport.camera(),
+    setView: (name) => viewport.setView(name), camera: () => viewport.camera(), cam: viewport.cam,
+    axes: () => viewport.axes(), setAxes: (pick) => viewport.setAxes(pick),
     setGraph(mode, scale) { if (mode) graphMode = mode; if (scale) graphScale = scale; drawGraph(); },
     getGraph: () => ({ mode: graphMode, scale: graphScale }),
     isDragging: () => viewport.isDragging(),
+    nudge: (right, forward, up) => viewport.nudge(right, forward, up),
     setCursor, getCursor: () => cursor, playFront, frontPlaying: () => !!anim,
     inside: () => viewport.inside(), viewMode: () => viewport.mode(),
-    light: () => viewport.light(), setLight: (patch) => viewport.setLight(patch),
+    light: () => viewport.light(), setLight: (patch) => viewport.setLight(patch), aimLaser: () => viewport.aimLaser(),
+    spin: () => viewport.spin(), setSpin: (patch) => viewport.setSpin(patch),
     overlay: () => viewport.overlay(), setOverlay: (name, on) => viewport.setOverlay(name, on),
   };
 }

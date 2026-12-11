@@ -27,7 +27,7 @@
  * 기하 음향의 첫 항이며 비교할 정확한 해가 없음. 자기 점검은 계량에서 직접 적분한 측지선과 끝점·퍼짐을 대조.
  */
 
-import { MIN_DISTANCE, pathGains } from './basis.js';
+import { MIN_DISTANCE, pathGains, turnPath } from './basis.js';
 
 const wrapPi = (x) => x - 2 * Math.PI * Math.round(x / (2 * Math.PI));
 
@@ -144,7 +144,7 @@ export function sl2TriangleArea(lam, p, q) {
 export function makeSl2Provider(scene, basis, base, { maxDist = Infinity, maxPaths = 400000 } = {}) {
   const { world, listener } = scene;
   const lam = 1 / world.geometry.radius, tau = 1 / (2 * world.geometry.radius);
-  const c = basis.c, K = basis.K, bands = basis.bands;
+  const c = basis.c, K = basis.K;
   const pairs = Math.max(0, Math.min(Math.floor((maxPaths - 1) / 2), 200, Number.isFinite(maxDist) ? Math.floor((tau * maxDist) / Math.PI) : 4));
   const count = 1 + 2 * pairs;
   const rows = new Float64Array(count * 6);
@@ -162,8 +162,8 @@ export function makeSl2Provider(scene, basis, base, { maxDist = Infinity, maxPat
         const L = Math.max(MIN_DISTANCE, rows[o]);
         P.delay[i] = L / c;
         const f = rows[o + 5] ? L / Math.sqrt(Math.max(Math.abs(rows[o + 4]), MIN_DISTANCE * L)) : 0;
-        pathGains(basis, L, i & 2 ? -f : f, P.gain, i * K);
-        if (i & 1) for (let n = 0; n < bands; n++) { P.gain[i * K + n * 2 + 1] = P.gain[i * K + n * 2]; P.gain[i * K + n * 2] = 0; }
+        pathGains(basis, L, f, P.gain, i * K);
+        turnPath(basis, P.gain, i * K, i);
         P.dir[i * 3] = rows[o + 1]; P.dir[i * 3 + 1] = rows[o + 2]; P.dir[i * 3 + 2] = rows[o + 3];
       }
       return P;

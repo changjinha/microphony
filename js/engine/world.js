@@ -7,6 +7,9 @@
  * Every axis has its own boundary / 축마다 경계를 따로 고름:
  *   hard   two reflecting walls. The copy in cell i is mirrored when i is odd; |i| reflections, each × √(1 − α).
  *   soft   two pressure-release walls (like a water surface): the same, and the sign flips at every reflection.
+ *   With a wall material (shape.material, core/media.js) a hard wall's factor is R·√(1 − α), R from the impedances —
+ *   negative when the wall is lighter than the medium. Soft walls stay the ideal −√(1 − α).
+ *   벽 재질이 있으면 단단한 벽의 계수는 R·√(1 − α) (R은 임피던스에서, 벽이 매질보다 가벼우면 음수). 부드러운 벽은 그대로.
  *   wrap   the two faces are glued: copies at i·L, no reflection, no flip.
  *   flip   glued with a mirror: crossing the face mirrors the NEXT axis (x → y, y → z, z → x) about the middle of
  *          the box. One flip axis with the next axis wrapped is the Klein bottle × a line or circle.
@@ -127,15 +130,14 @@ export function makeShape(shape) {
         out[b] = idx[b] * L[b] + (mirrored ? L[b] - s[b] : s[b]);
       }
     },
-    /** Amplitude factor of that copy: wall losses and the sign from soft walls. beta = √(1 − α). / 벽 손실과 부호 */
-    factor(i, j, k, beta) {
+    /** Amplitude factor of that copy: wall losses and signs. beta = factor of one hard wall (may be negative), betaSoft = √(1 − α). / 벽 손실과 부호 */
+    factor(i, j, k, beta, betaSoft = Math.abs(beta)) {
       const idx = [i, j, k];
       let f = 1;
       for (let b = 0; b < 3; b++) {
         if (!isWall(axes[b])) continue;
         const n = Math.abs(idx[b]);
-        f *= Math.pow(beta, n);
-        if (axes[b] === 'soft' && (n & 1)) f = -f;
+        if (axes[b] === 'soft') { f *= Math.pow(betaSoft, n); if (n & 1) f = -f; } else f *= Math.pow(beta, n);
       }
       return f;
     },

@@ -1,7 +1,8 @@
 /**
  * Microphony — ui/timeline.js
  * The scene laid out in emission time: one row per source with the stretch its signal sounds and, for a moving
- * source, the stretch its motion takes; the window the preview renders; and the playhead.
+ * source, the stretch its motion takes; the window the preview renders; the times where a switch track changes a
+ * choice of the world (small marks on the ruler); and the playhead.
  * 방출 시각으로 펼친 장면: 음원마다 신호가 나는 구간과 움직이는 구간, 미리듣기가 렌더하는 구간, 재생 머리.
  *
  * Drag anywhere to move the playhead. In scene mode letting go also starts the preview window there.
@@ -26,7 +27,13 @@ export function timelineModel(scene, preview) {
   });
   const window = preview.mode === 'scene' ? [preview.t0, preview.t0 + Math.min(20, preview.length)] : null;
   if (window) span = Math.max(span, Math.min(window[1], window[0] + 1));
-  return { span, rows, window };
+  // where a switch track (core/envelope.js) changes its value / 전환 트랙이 값을 바꾸는 시각
+  const switches = [];
+  for (const e of scene.envelopes || []) {
+    if (!e.on || !e.step) continue;
+    for (let i = 1; i < e.points.length; i++) if (e.points[i][1] !== e.points[i - 1][1]) { switches.push({ t: e.points[i][0], value: e.points[i][1] }); span = Math.max(span, e.points[i][0]); }
+  }
+  return { span, rows, window, switches };
 }
 
 const PAD_L = 8, PAD_R = 8, RULER = 16, ROW = 13;
@@ -69,6 +76,12 @@ export function createTimeline({ canvas, getState, getTime, onScrub, onCommit, c
       }
       g.fillStyle = colours.text; g.fillText(row.name, PAD_L + 3, y);
     });
+    // switch marks: a small triangle under the ruler, the new value beside it / 전환 표시
+    g.fillStyle = colours.listener;
+    for (const sw of model.switches) {
+      const x = X(sw.t);
+      g.beginPath(); g.moveTo(x - 4, RULER - 6); g.lineTo(x + 4, RULER - 6); g.lineTo(x, RULER); g.fill();
+    }
     const now = getTime();
     if (now != null) {
       const x = Math.round(X(Math.min(span, Math.max(0, now)))) + 0.5;

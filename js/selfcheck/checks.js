@@ -10,12 +10,16 @@
 import { buildHrirModel, parseHrirName } from '../audio/hrir.js';
 import { decodeWav, encodeWavFloat, resample } from '../audio/wav.js';
 import { createHistory } from '../core/history.js';
-import { defaultScene, makeSignal, makeSource, normalizeScene, serializeScene } from '../core/scene.js';
+import { MEDIA, applyMediumPreset, wallReflection } from '../core/media.js';
+import { BLEND_GEOMETRIES, SURFACE_BLEND, blendPlane, blendPoint, surfaceBlendPoint, defaultScene, makeSignal, makeSource, normalizeScene, normalizeSynthParams, serializeScene, sourcePositionAt } from '../core/scene.js';
+import { ENVELOPE_HOP, detectPath, envelopeValue, makeSourcePositionAt, runWeight, sceneAt, sourceMoves, sourcePassthrough, stepValue, worldEnvelopes, worldKey } from '../core/envelope.js';
 import { convolve, convolveMulti, magnitudeSpectrum } from '../dsp/fft.js';
 import { bandKernels } from '../dsp/kernels.js';
-import { makeBuiltin } from '../dsp/signals.js';
+import { makeBuiltin, synthEnvelope } from '../dsp/signals.js';
 import { distance } from '../engine/geometry.js';
+import { solvExp, solvGeodesics } from '../engine/solv.js';
 import { prepare, previewScene, renderScene, sourceIR } from '../engine/render.js';
+import { staticIR } from '../engine/pathengine.js';
 import { expMap, hyperbolicBase } from '../engine/geometry.js';
 import { nilGeodesics, nilRelative } from '../engine/nil.js';
 import { sl2Geodesics, sl2TriangleArea } from '../engine/sl2.js';
@@ -26,11 +30,17 @@ import { enumerateGroup, groupPresets } from '../engine/group.js';
 import { allocPaths } from '../engine/listener.js';
 import { wallPresets } from '../engine/walls.js';
 import { latticeVectors, makeShape } from '../engine/world.js';
-import { sightProvider } from '../ui/inside.js';
+import { createInsideView, shortestSight, sightProvider } from '../ui/inside.js';
 import { outsideMap } from '../ui/outside.js';
+import { spaceLattice } from '../ui/lattice.js';
 import { timelineModel } from '../ui/timeline.js';
 import { brightness, flashShell, laserPath, makeTracer } from '../ui/light.js';
-import { VIEWS, frameSphere, makeCamera, makeProjector, rayAxis, rayPlane } from '../ui/camera.js';
+import { axisCount, axisTriples, displayPoint, droppedAxes, droppedOffset, validAxes } from '../ui/axes.js';
+import { VIEWS, cameraFrame, floorAxes, frameSphere, makeCamera, makeProjector, rayAxis, rayPlane } from '../ui/camera.js';
+import { RATE_MAX, RATE_MIN, autoRate, keyDirection, makeStepper } from '../ui/keymove.js';
+import { LoudnessAnalyzer } from '../dsp/loudness.js';
+import { LOCK_ALPHA, biquadCoefs, biquadMagDb, createDbTaper, createDefaultOutputConfig, eqBiquads, eqIsActive, eqResponseDb, faderAmp, faderDb, faderNormForDb, loudnessLockStep, normalizeOutputConfig, normalizeOutputEq, outputAmpFor, outputIsNeutral } from '../dsp/output.js';
+import { buildLoudnessWorkletSource, renderThroughOutput } from '../ui/outputbus.js';
 
 const SR = 48000;
 const C = 343;
@@ -54,6 +64,12 @@ function makeScene(mod) {
 }
 const sum2 = (ch) => { const o = new Float32Array(Math.max(ch[0].length, ch[1].length)); for (let i = 0; i < o.length; i++) o[i] = (ch[0][i] || 0) + (ch[1][i] || 0); return o; };
 const irOf = (scene, pos) => sourceIR(prepare(scene), Float64Array.from([...pos, 0, 0].slice(0, 5))).channels;
+/**
+ * The pressure at the listener, whatever direction each path comes from: one bus, no ears, put out as [p/√2, p/√2]
+ * so that (L + R)/√2 = p. For paths that do not all arrive in the median plane (foci). / 방향과 무관한 청자 자리의 압력
+ */
+const OMNI = { groups: 1, per: 1, buses: 1, latency: 0, project(dx, dy, dz, W, D) { W[0] = 1; D[0] = 0; }, finalize: (b) => [b[0].map((v) => v * Math.SQRT1_2), b[0].map((v) => v * Math.SQRT1_2)] };
+const pressureOf = (scene, pos) => { const ctx = prepare(scene); return staticIR(ctx.provider, ctx.basis, OMNI, Float64Array.from([...pos, 0, 0].slice(0, 5)), ctx.maxDelay).channels; };
 
 /** |DFT| of h at frequency f. / 주파수 f에서의 응답 크기 */
 function respAt(h, f) {
@@ -80,6 +96,129 @@ function zeroCrossFreq(x, t0, t1) {
   }
   return ((count - 1) * SR) / (last - first);
 }
+
+/*
+ * Exact references on the hyperbolic plane H² of radius R, for the operator A = −Δ − 1/(4R²) that H²×R and the
+ * (κ₁, κ₂) plane use (spectrum [0, ∞), spectral parameter ρ/R). Complex numbers are [re, im]; z = k² with Im z > 0.
+ *   resolvent   (A − z)⁻¹ at distance d = Q_{μ−½}(cosh(d/R))/(2π),  μ = −i·R·√z  (Re μ > 0)
+ *               Q_ν(cosh η) = √π·Γ(ν+1)/Γ(ν+3/2)·e^{−(ν+1)η}·₂F₁(½, ν+1; ν+3/2; e^{−2η})
+ *   spectrum    δ = ∫₀^∞ ρ·tanh(πρ)/(2πR²)·P_{−½+iρ}(cosh(d/R)) dρ, P by the Mehler integral
+ * A product space's resolvent is the other factor's spectral sum (or integral) of the H² resolvent at z − λ.
+ * 반지름 R인 쌍곡면 H²의 정확한 기준: 레졸벤트(르장드르 Q)와 스펙트럼 분해(원뿔 함수). 곱공간은 다른 인수의 스펙트럼으로 합함.
+ */
+const LANCZOS = [0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7];
+/** ln Γ(z) for Re z ≥ ½ (Lanczos, g = 7); the imaginary part is taken modulo 2π. / 복소 로그 감마 */
+function lnGamma(re, im) {
+  const zr = re - 1;
+  let xr = LANCZOS[0], xi = 0;
+  for (let i = 1; i < 9; i++) { const a = zr + i, d = a * a + im * im; xr += (LANCZOS[i] * a) / d; xi -= (LANCZOS[i] * im) / d; }
+  const tr = zr + 7.5, lr = Math.log(Math.hypot(tr, im)), li = Math.atan2(im, tr), ar = zr + 0.5;
+  return [0.5 * Math.log(2 * Math.PI) + ar * lr - im * li - tr + Math.log(Math.hypot(xr, xi)), ar * li + im * lr - im + Math.atan2(xi, xr)];
+}
+/** √z with a non-negative imaginary part. / 허수부가 음이 아닌 제곱근 */
+function sqrtUp(zr, zi) { const m = Math.hypot(zr, zi); const r = Math.sqrt(Math.max(0, (m + zr) / 2)), i = Math.sqrt(Math.max(0, (m - zr) / 2)); return [zi < 0 ? -r : r, i]; }
+/** Q_{μ−½}(cosh η) for Re μ > 0, by the series in e^{−2η}. / e^{−2η} 급수로 구한 Q */
+function legendreQ(mr, mi, eta) {
+  const x = Math.exp(-2 * eta);
+  let sr = 0, si = 0, tr = 1, ti = 0;
+  for (let n = 0; n < 20000; n++) {
+    sr += tr; si += ti;
+    // term ×= (½ + n)(μ + ½ + n)/((μ + 1 + n)(n + 1))·x / 항의 비
+    const br = mr + 0.5 + n, cr = mr + 1 + n, d = cr * cr + mi * mi;
+    const qr = (br * cr + mi * mi) / d, qi = (mi * cr - br * mi) / d, f = ((0.5 + n) * x) / (n + 1);
+    const nr = (tr * qr - ti * qi) * f; ti = (tr * qi + ti * qr) * f; tr = nr;
+    if (Math.hypot(tr, ti) < 1e-16 * Math.hypot(sr, si)) break;
+  }
+  const g1 = lnGamma(mr + 0.5, mi), g2 = lnGamma(mr + 1, mi);
+  const er = 0.5 * Math.log(Math.PI) + g1[0] - g2[0] - (mr + 0.5) * eta, ei = g1[1] - g2[1] - mi * eta, e = Math.exp(er);
+  const pr = e * Math.cos(ei), pi = e * Math.sin(ei);
+  return [pr * sr - pi * si, pr * si + pi * sr];
+}
+/** (A − z)⁻¹ on H² of radius R at distance d > 0. / 쌍곡면의 레졸벤트 핵 */
+function h2Resolvent(d, zr, zi, R) {
+  const s = sqrtUp(zr, zi), q = legendreQ(R * s[1], -R * s[0], d / R);
+  return [q[0] / (2 * Math.PI), q[1] / (2 * Math.PI)];
+}
+/** Q_{μ−½}(cosh η) = ∫_η^∞ e^{−μt}/√(2cosh t − 2cosh η) dt, t = η + u² (Simpson); the check on the series. / 적분형 Q */
+function legendreQIntegral(mr, mi, eta, N = 40000, T = 60) {
+  const U = Math.sqrt(T / Math.max(mr, 0.05)), h = U / N;
+  let sr = 0, si = 0;
+  for (let i = 0; i <= N; i++) {
+    const u = i * h, t = eta + u * u;
+    const f = i === 0 ? 2 / Math.sqrt(2 * Math.sinh(eta)) : (2 * u) / Math.sqrt(4 * Math.sinh(eta + (u * u) / 2) * Math.sinh((u * u) / 2));
+    const w = (i === 0 || i === N ? 1 : i % 2 ? 4 : 2) * f * Math.exp(-mr * t);
+    sr += w * Math.cos(mi * t); si -= w * Math.sin(mi * t);
+  }
+  return [(sr * h) / 3, (si * h) / 3];
+}
+/** Conical function P_{−½+iρ}(cosh η) = (√2/π)∫₀^η cos(ρt)/√(cosh η − cosh t) dt, t = η − w² (Simpson). / 원뿔 함수 */
+function conicalP(rho, eta, N = 600) {
+  const h = Math.sqrt(eta) / N;
+  let s = 0;
+  for (let i = 0; i <= N; i++) {
+    const w = i * h;
+    const f = i === 0 ? 2 / Math.sqrt(Math.sinh(eta)) : (2 * w) / Math.sqrt(2 * Math.sinh(eta - (w * w) / 2) * Math.sinh((w * w) / 2));
+    s += (i === 0 || i === N ? 1 : i % 2 ? 4 : 2) * f * Math.cos(rho * (eta - w * w));
+  }
+  return ((Math.SQRT2 / Math.PI) * s * h) / 3;
+}
+/** J₀(x) as the mean of cos(x·sin θ) over a period (trapezoid, exact to rounding for N > x + 40). / 베셀 J₀ */
+function besselJ0(x) { const N = Math.ceil(Math.abs(x)) + 48; let s = 0; for (let j = 0; j < N; j++) s += Math.cos(x * Math.sin((2 * Math.PI * j) / N)); return s / N; }
+/** Simpson's rule for a complex integrand f(x) → [re, im] on [0, b], step about h. / 심프슨 적분 */
+function simpsonC(f, b, h) {
+  let N = Math.ceil(b / h); N += N % 2;
+  const dx = b / N;
+  let sr = 0, si = 0;
+  for (let i = 0; i <= N; i++) { const v = f(i * dx, i), w = i === 0 || i === N ? 1 : i % 2 ? 4 : 2; sr += w * v[0]; si += w * v[1]; }
+  return [(sr * dx) / 3, (si * dx) / 3];
+}
+/** The engine's response at frequency f under the damping e^{−γt}: Σ h·e^{−γt}·e^{iωt}, pressure (L + R)/√2. / 감쇠를 건 엔진 응답 */
+function dampedResponse(ch, f, gam) {
+  const w = 2 * Math.PI * f;
+  let re = 0, im = 0;
+  for (let i = 0; i < ch[0].length; i++) { const v = (ch[0][i] + ch[1][i]) * Math.SQRT1_2 * Math.exp((-gam * i) / SR); re += v * Math.cos((w * i) / SR); im += v * Math.sin((w * i) / SR); }
+  return [re, im];
+}
+/** k² at ω + iγ. / 복소 주파수의 k² */
+const dampedK2 = (f, gam) => { const w = 2 * Math.PI * f; return [(w * w - gam * gam) / (C * C), (2 * w * gam) / (C * C)]; };
+/** Resolvent kernels of the product spaces with H² (the second factor, radius R2, distance d2 > 0). / H²를 낀 곱공간의 레졸벤트 */
+const H2REF = {
+  cut: 40, // stop where e^{−√λ·d2} < e^{−40} / 꼬리를 자르는 곳
+  /** H²×R: (1/π)∫₀^∞ cos(qh)·G_H²(d; z − q²) dq */
+  h2r(R, d, h, z) { const top = Math.hypot(...sqrtUp(...z)) + this.cut / d; return simpsonC((q) => { const g = h2Resolvent(d, z[0] - q * q, z[1], R), c = Math.cos(q * h) / Math.PI; return [c * g[0], c * g[1]]; }, top, 0.01); },
+  /** H²×R the other way: ∫ ρ·tanh(πρ)/(2πR²)·P(ρ)·i·e^{ik_ρ|h|}/(2k_ρ) dρ, k_ρ² = z − ρ²/R² (h > 0) */
+  h2rSpectral(R, d, h, z) {
+    const top = R * (Math.hypot(...sqrtUp(...z)) + this.cut / h);
+    return simpsonC((r) => {
+      const k = sqrtUp(z[0] - (r / R) ** 2, z[1]), e = Math.exp(-k[1] * h), er = e * Math.cos(k[0] * h), ei = e * Math.sin(k[0] * h);
+      const den = 2 * (k[0] * k[0] + k[1] * k[1]), tr = -(ei * k[0] - er * k[1]) / den, ti = (er * k[0] + ei * k[1]) / den; // i·e^{ikh}/(2k)
+      const m = (r * Math.tanh(Math.PI * r) * conicalP(r, d / R)) / (2 * Math.PI * R * R);
+      return [m * tr, m * ti];
+    }, top, 0.01);
+  },
+  /** S²×H²: Σ (2l+1)·P_l(cos θ)/(4πR1²)·G_H²(d2; z − ((l+½)/R1)²) */
+  s2h2(R1, t1, R2, d2, z) {
+    const top = Math.hypot(...sqrtUp(...z)) + this.cut / d2, x = Math.cos(t1);
+    let p0 = 1, p1 = x, sr = 0, si = 0;
+    for (let l = 0; (l + 0.5) / R1 < top; l++) {
+      const P = l === 0 ? 1 : p1;
+      if (l >= 1) { const nx = ((2 * l + 1) * x * p1 - l * p0) / (l + 1); p0 = p1; p1 = nx; }
+      const g = h2Resolvent(d2, z[0] - ((l + 0.5) / R1) ** 2, z[1], R2), a = ((2 * l + 1) * P) / (4 * Math.PI * R1 * R1);
+      sr += a * g[0]; si += a * g[1];
+    }
+    return [sr, si];
+  },
+  /** E²×H²: ∫ q·J₀(qr)/(2π)·G_H²(d2; z − q²) dq */
+  e2h2(r, R2, d2, z) {
+    const top = Math.hypot(...sqrtUp(...z)) + this.cut / d2;
+    return simpsonC((q) => { const g = h2Resolvent(d2, z[0] - q * q, z[1], R2), m = (q * besselJ0(q * r)) / (2 * Math.PI); return [m * g[0], m * g[1]]; }, top, 0.01);
+  },
+  /** H²×H²: ∫ ρ·tanh(πρ)/(2πR1²)·P(ρ; d1)·G_H²(d2; z − ρ²/R1²) dρ */
+  h2h2(R1, d1, R2, d2, z) {
+    const top = R1 * (Math.hypot(...sqrtUp(...z)) + this.cut / d2);
+    return simpsonC((r) => { const g = h2Resolvent(d2, z[0] - (r / R1) ** 2, z[1], R2), m = (r * Math.tanh(Math.PI * r) * conicalP(r, d1 / R1)) / (2 * Math.PI * R1 * R1); return [m * g[0], m * g[1]]; }, top, 0.01);
+  },
+};
 
 /** Geodesics straight from a metric: Christoffel symbols by finite differences, RK4. Returns the end point. / 계량에서 직접 적분한 측지선 */
 function geodesicFlow(metric) {
@@ -129,6 +268,29 @@ function sphereAsMeasured() {
 
 export const CHECKS = [
   // ───────────────────────────── dsp
+  { group: 'ui', name: 'space lattice: the coordinate lattice in flat space, true distances along the spokes', run() {
+    // flat: every point is centre + step·(i, j, k), 11³ points and 3·10·11² edges / 평탄: 좌표 격자 그대로
+    const flat = defaultScene().world;
+    const c = [1, -2, 0.5], step = 2, half = 5;
+    const F = spaceLattice({ ...flat, geometry: { type: 'euclid' } }, c, step, half);
+    if (F.pts.length !== 11 ** 3 || F.lines.length !== 3 * 10 * 11 ** 2) fail(`${F.pts.length} points, ${F.lines.length} lines`);
+    let worst = 0;
+    for (const q of F.pts) { const u = q.p.map((v, k) => (v - c[k]) / step); worst = Math.max(worst, ...u.map((v) => Math.abs(v - Math.round(v)))); }
+    if (worst > 1e-9) fail(`flat lattice off the coordinates by ${worst} steps`);
+    // curved: a point's distance from the centre is its length in the flat lattice (the exponential map) / 곡면: 중심까지 거리 = 평탄 격자에서의 길이
+    const out = [];
+    for (const type of ['sphere', 'hyperbolic', 'nil', 'sl2', 's2r']) {
+      const world = { ...flat, geometry: { ...flat.geometry, type, radius: 10 } };
+      const L = spaceLattice(world, [0, 0, 0], 1.5, 3);
+      let err = 0, used = 0;
+      for (const q of L.pts) if (q.r > 0 && q.r * 1.5 < 6) { err = Math.max(err, Math.abs(distance(world, [0, 0, 0], q.p) - q.r * 1.5)); used++; }
+      if (!(err < 1e-4)) fail(`${type}: distance off by ${err} m`);
+      out.push(`${type} ${used}`);
+    }
+    const S = spaceLattice({ ...flat, geometry: { ...flat.geometry, type: 'sphere', radius: 2 } }, [0, 0, 0], 1, 5);
+    if (S.pts.some((q) => q.r >= Math.PI * 2)) fail('S³ lattice runs past πR');
+    return `flat: ${F.pts.length} points on the coordinates; spokes checked (${out.join(', ')} points)`;
+  } },
   { group: 'dsp', name: 'FFT convolution equals direct convolution', run() {
     const a = makeBuiltin('noise', { duration: 0.01 }, SR), b = makeBuiltin('noise', { duration: 0.004 }, SR).map((v, i) => v * Math.cos(i));
     const y = convolve(a, b);
@@ -261,6 +423,76 @@ export const CHECKS = [
     const c2 = makeScene((sc) => { sc.world.medium.soundSpeed = 1500; });
     out.push(near(centroid(sum2(irOf(c2, [0, 30, 0]))), (30 / 1500) * SR, 0.02, 'c=1500 m/s delay'));
     return out.join('; ');
+  } },
+
+  { group: 'medium', name: 'medium presets: speeds and loss tables against hand-worked numbers; a file from before has air', run() {
+    const out = [];
+    const rel = (got, want, tol, label) => { if (!(Math.abs(got / want - 1) <= tol)) fail(`${label}: got ${got}, expected ${want} within ${tol * 100} %`); };
+    // worked by hand from the formulas in core/media.js (dB/m at 250, 1 k, 4 k, 16 k Hz) / 식에서 손으로 계산한 값
+    const want = { water: [1.357e-8, 2.171e-7, 3.474e-6, 5.559e-5], sea: [1.016e-5, 6.90e-5, 2.820e-4, 2.769e-3], helium: [2.87e-6, 4.59e-5, 7.35e-4, 1.18e-2] };
+    for (const k of Object.keys(want)) want[k].forEach((v, i) => rel(MEDIA[k].absorption.dBPerMeter[i], v, 0.01, `${k} loss at ${MEDIA[k].absorption.freqs[i]} Hz`));
+    out.push('water, sea, helium loss tables within 1 %');
+    // ideal gas: c = √(γRT/M) at 20 °C / 이상 기체의 음속
+    const gas = (gamma, M) => Math.sqrt((gamma * 8.314462 * 293.15) / M);
+    out.push(near(MEDIA.helium.soundSpeed, gas(5 / 3, 0.004003), 1, 'helium c [m/s]'), near(MEDIA.sf6.soundSpeed, gas(1.094, 0.14606), 1, 'SF6 c [m/s]'), near(MEDIA.air.soundSpeed, gas(1.4, 0.028965), 1, 'air c [m/s]'));
+    const w = makeScene((sc) => { applyMediumPreset(sc.world.medium, 'water'); });
+    if (w.world.medium.preset !== 'water') fail(`preset after normalizing: ${w.world.medium.preset}`);
+    out.push(near(centroid(sum2(irOf(w, [0, 30, 0]))), (30 / 1481) * SR, 0.02, 'water: delay over 30 m [samples]'));
+    const again = normalizeScene(JSON.parse(serializeScene(w)));
+    if (again.world.medium.preset !== 'water' || again.world.medium.density !== 998) fail('water does not survive the scene file');
+    again.world.medium.soundSpeed = 1400;
+    if (normalizeScene(again).world.medium.preset !== 'custom') fail('a changed speed must read as custom');
+    // a file written before density, material and head existed / 밀도·재질·머리가 생기기 전의 파일
+    const old = JSON.parse(serializeScene(defaultScene()));
+    delete old.world.medium.density; delete old.world.medium.preset; delete old.world.shape.material; delete old.translation.head;
+    old.world.shape.walls = [{ points: [[0, 0, 0], [1, 0, 0], [1, 1, 0]] }];
+    const o = normalizeScene(old);
+    if (o.world.medium.preset !== 'air' || o.world.medium.density !== 1.204 || o.world.shape.material !== 'none' || o.world.shape.walls[0].material !== null || o.translation.head !== 'air') fail('an older file does not load as air / no material / head in air');
+    const lie = JSON.parse(serializeScene(defaultScene())); lie.world.medium.preset = 'water';
+    if (normalizeScene(lie).world.medium.preset !== 'air') fail('the preset name must follow the numbers');
+    out.push('older file → air, no material, head in air; preset name follows the numbers');
+    return out.join('; ');
+  } },
+  { group: 'medium', name: 'wall materials: R from the impedances; a wall of the medium itself vanishes; pool surface inverts, floor loses', run() {
+    const water = { soundSpeed: 1481, density: 998 }, air = { soundSpeed: 343, density: 1.204 };
+    const out = [
+      near(wallReflection('air', water), -0.999441, 2e-6, 'air seen from water'),
+      near(wallReflection('concrete', water), 0.69329, 1e-4, 'concrete seen from water'),
+      near(wallReflection('concrete', air), 1 - (2 * 343 * 1.204) / (2400 * 3400), 1e-7, 'concrete seen from air'),
+      near(wallReflection('water', water), 0, 1e-12, 'water seen from water'),
+    ];
+    if (wallReflection('none', water) !== null) fail('no material must give no factor');
+    const inWater = (mod) => makeScene((s) => { s.world.medium.soundSpeed = 1481; s.world.medium.density = 998; s.world.shape = { ...s.world.shape, size: [4, 3, 2.5], wallAbsorption: 0, maxOrder: 6 }; s.listener.position = [2, 1.5, 0.8, 0, 0]; s.render.irLength = 0.05; mod(s); });
+    const paths = (sc, from = [2, 1.5, 1.5], reach = 1e9) => { const ctx = prepare(sc), P = allocPaths(ctx.provider.count, ctx.basis.K); ctx.provider.evaluate(Float64Array.of(...from, 0, 0), P); const o = []; for (let i = 0; i < P.count; i++) if (P.gain[i * ctx.basis.K] !== 0 && P.delay[i] * sc.world.medium.soundSpeed < reach) o.push([P.delay[i] * sc.world.medium.soundSpeed, P.gain[i * ctx.basis.K]]); return o.sort((x, y) => x[0] - y[0] || x[1] - y[1]); };
+    // a room whose walls are the medium: nothing comes back / 벽이 매질과 같으면 돌아오는 것이 없음
+    const none = paths(inWater((s) => { s.world.shape.type = 'room'; s.world.shape.material = 'water'; }));
+    if (none.length !== 1) fail(`water walls in water: ${none.length} paths, expected the direct one only`);
+    out.push(near(none[0][1], 1 / 0.7, 1e-6, 'water walls in water: only the direct sound, gain'));
+    // the box room and six polygons agree, wall absorption on top / 상자 방과 다각형 여섯 장이 일치
+    const a = paths(inWater((s) => { s.world.shape.type = 'room'; s.world.shape.material = 'concrete'; s.world.shape.wallAbsorption = 0.1; s.world.shape.maxOrder = 40; }), [3.1, 2.2, 1.7], 6.5);
+    const b = paths(inWater((s) => { s.world.shape.type = 'walls'; s.world.shape.material = 'concrete'; s.world.shape.wallAbsorption = 0.1; s.world.shape.walls = wallPresets(s.world.shape).box; }), [3.1, 2.2, 1.7], 6.5);
+    if (a.length !== b.length || a.length < 20) fail(`concrete under water: ${a.length} paths in the room, ${b.length} from the polygons`);
+    let worst = 0; a.forEach((x, i) => { worst = Math.max(worst, Math.abs(x[0] - b[i][0]), Math.abs(x[1] - b[i][1])); });
+    if (!(worst < 1e-5)) fail(`concrete under water: room and polygons differ by ${worst.toExponential(2)}`);
+    const first = a.find((x) => x[0] > 2.6); // nearest wall reflection has one bounce / 가장 가까운 반사는 한 번 튕김
+    out.push(`room = polygons over ${a.length} paths (${worst.toExponential(1)})`, near(a[1][1] * a[1][0], 0.69329 * Math.sqrt(0.9), 1e-4, 'first reflection, gain × length'));
+    if (!first) fail('no later path');
+    // pool: source above the listener; floor image 2.3 m, surface image 2.7 m / 수영장: 바닥 상 2.3 m, 수면 상 2.7 m
+    const pool = paths(inWater((s) => { s.world.shape.type = 'walls'; s.world.shape.walls = wallPresets(s.world.shape).pool; }));
+    out.push(near(pool[0][0], 0.7, 1e-9, 'pool direct [m]'), near(pool[1][0], 2.3, 1e-9, 'floor path [m]'), near(pool[1][1] * 2.3, 0.69329, 1e-4, 'floor: gain × length'), near(pool[2][0], 2.7, 1e-9, 'surface path [m]'), near(pool[2][1] * 2.7, -0.999441, 1e-5, 'surface: gain × length'));
+    // the same pool filled with air: the top is no wall at all / 공기로 채우면 윗면은 벽이 아님
+    const dry = paths(makeScene((s) => { s.world.shape = { ...s.world.shape, type: 'walls', size: [4, 3, 2.5], wallAbsorption: 0, maxOrder: 1 }; s.world.shape.walls = wallPresets(s.world.shape).pool; s.listener.position = [2, 1.5, 0.8, 0, 0]; }));
+    if (dry.some((x) => Math.abs(x[0] - 2.7) < 1e-6)) fail('pool in air: the open top reflects');
+    out.push(near(dry[1][1] * 2.3, 1 - (2 * 343 * 1.204) / (2400 * 3400), 1e-6, 'pool in air, floor: gain × length'));
+    return out.join('; ');
+  } },
+  { group: 'translation', name: 'binaural head in the medium: the time difference scales with 1/c; the default head stays in air', run() {
+    const itd = (mod, x = 3) => { const h = irOf(makeScene((sc) => { sc.translation.type = 'binaural'; mod(sc); }), [x, 0, 0]); return (centroid(h[0].subarray(0, 600)) - centroid(h[1].subarray(0, 600))) / SR * 1e6; };
+    const air = itd(() => {});
+    const adapted = itd((sc) => { applyMediumPreset(sc.world.medium, 'water'); sc.world.medium.absorption = { freqs: [1000], dBPerMeter: [0] }; });
+    const wet = itd((sc) => { applyMediumPreset(sc.world.medium, 'water'); sc.world.medium.absorption = { freqs: [1000], dBPerMeter: [0] }; sc.translation.head = 'medium'; });
+    const slow = itd((sc) => { sc.world.medium.soundSpeed = 171.5; sc.translation.head = 'medium'; }, 1.5); // 1.5 m: the same arrival sample as 3 m in air / 공기 3 m와 같은 도착 표본
+    return `${near(adapted, air, 1, 'head at home in water: time difference [µs]')}; ${near(wet / air, 343 / 1481, 0.006, 'human head in water: ratio to air')}; ${near(slow / air, 2, 0.04, 'at half the speed of sound: ratio')}`;
   } },
 
   // ───────────────────────────── room
@@ -654,6 +886,58 @@ export const CHECKS = [
     }
     return `${out.join('; ')}: within ${(worst * 100).toFixed(2)} %`;
   } },
+  { group: 'curved', name: 'H²×R: the path sum agrees with the exact resolvent (1/π)∫ cos(qh)·Q_{μ−½}(cosh(d/R))/(2π) dq, μ = −iR√(k² − q²)', run() {
+    // As for S²×R: source straight ahead, both sides damped by e^{−γt}; the n = 3 unit is 4π × the resolvent. / n = 3 단위는 레졸벤트의 4π배
+    const gam = 40;
+    const out = [];
+    let worst = 0;
+    for (const [R, d, h, freqs] of [[3, 2, 1.5, [300, 1000, 2500]], [3, 5, 0.5, [500, 1500]], [5, 1, 4, [200, 800]], [2, 3, 0, [600]]]) {
+      const sc = makeScene((s) => { s.world.geometry = { type: 'h2r', radius: R }; s.render.irLength = 0.4; });
+      const ch = irOf(sc, [0, d, h]);
+      const errs = [];
+      for (const f of freqs) {
+        const [re, im] = dampedResponse(ch, f, gam), g = H2REF.h2r(R, d, h, dampedK2(f, gam)), mr = 4 * Math.PI * g[0], mi = 4 * Math.PI * g[1];
+        const err = Math.hypot(re - mr, im - mi) / Math.hypot(mr, mi);
+        worst = Math.max(worst, err);
+        errs.push(`${f} Hz ${(err * 100).toFixed(2)} %`);
+        if (!(err < 0.02)) fail(`R ${R} m, d ${d} m, h ${h} m, ${f} Hz: path sum ${re.toExponential(3)} ${im.toExponential(3)}i, exact ${mr.toExponential(3)} ${mi.toExponential(3)}i (${(err * 100).toFixed(1)} % apart)`);
+      }
+      out.push(`R ${R} m, d ${d} m, h ${h} m: ${errs.join(', ')}`);
+    }
+    return `${out.join('; ')}: within ${(worst * 100).toFixed(2)} %`;
+  } },
+  { group: 'curved', name: 'S²×R on and near the focal lines: the path sum (uniform form, engine/focus.js) agrees with the mode sum', run() {
+    // Same reference as above. ψ = angle from the focus: on the line (0), inside W/2, in the blend, and the even focus. / ψ = 초점에서의 각
+    const gam = 40, out = [], worst = {};
+    const modeSum = (R, th, h, w) => {
+      let mr = 0, mi = 0, p0 = 1, p1 = Math.cos(th);
+      const k2r = (w * w - gam * gam) / (C * C), k2i = (2 * w * gam) / (C * C);
+      for (let l = 0; l < 20000; l++) {
+        const P = l === 0 ? p0 : p1;
+        if (l >= 1) { const next = ((2 * l + 1) * Math.cos(th) * p1 - l * p0) / (l + 1); p0 = p1; p1 = next; }
+        const ar = k2r - ((l + 0.5) / R) ** 2, mod = Math.hypot(ar, k2i);
+        const kr = Math.sqrt((mod + ar) / 2), ki = Math.sqrt((mod - ar) / 2);
+        const e = Math.exp(-ki * h), er = e * Math.cos(kr * h), ei = e * Math.sin(kr * h), den = 2 * (kr * kr + ki * ki);
+        mr += ((2 * l + 1) / (R * R)) * P * (-(ei * kr - er * ki) / den); mi += ((2 * l + 1) / (R * R)) * P * ((er * kr + ei * ki) / den);
+        if (ki * h > 40) break;
+      }
+      return [mr, mi];
+    };
+    for (const [R, th, h, tol] of [[3, Math.PI, 1, 0.03], [3, Math.PI - 0.01, 1, 0.03], [3, Math.PI - 0.08, 0.6, 0.03], [3, Math.PI - 0.2, 1, 0.05], [2, Math.PI - 0.02, 0.3, 0.04], [3, 0.05, 1.5, 0.03]]) {
+      const sc = makeScene((s) => { s.world.geometry = { type: 's2r', radius: R }; s.render.irLength = 0.4; });
+      const ch = pressureOf(sc, [0, R * th, h]); // the sub-paths arrive from every side of the focus / 부분 경로는 초점 둘레 모든 쪽에서 옴
+      const errs = [];
+      for (const f of [100, 300, 1000, 3000]) {
+        const [re, im] = dampedResponse(ch, f, gam), [mr, mi] = modeSum(R, th, h, 2 * Math.PI * f);
+        const err = Math.hypot(re - mr, im - mi) / Math.hypot(mr, mi), key = `${f} Hz`;
+        worst[key] = Math.max(worst[key] || 0, err);
+        errs.push(`${f} Hz ${(err * 100).toFixed(2)} %`);
+        if (!(err < tol * Math.max(1, Math.sqrt(300 / f)))) fail(`R ${R} m, θ ${th.toFixed(3)}, h ${h} m, ${f} Hz: path sum ${re.toExponential(3)} ${im.toExponential(3)}i, mode sum ${mr.toExponential(3)} ${mi.toExponential(3)}i (${(err * 100).toFixed(1)} % apart)`);
+      }
+      out.push(`R ${R} m, Rψ ${(R * Math.min(th, Math.PI - th)).toFixed(2)} m, h ${h} m: ${errs.join(', ')}`);
+    }
+    return `${out.join('; ')}; worst ${Object.entries(worst).map(([k, v]) => `${k} ${(v * 100).toFixed(2)} %`).join(', ')}`;
+  } },
   { group: 'curved', name: 'S²×R: after one focal line the pulse is −1/(π(t − τ)) (rises before the arrival, negative after); after two it is inverted', run() {
     const R = 3, th = 1, h = 2, turn = 2 * Math.PI * R;
     const sc = makeScene((s) => { s.world.geometry = { type: 's2r', radius: R }; s.render.irLength = 0.2; });
@@ -865,6 +1149,23 @@ export const CHECKS = [
     return out.join('; ');
   } },
 
+  { group: 'viewport', name: 'listener\'s view shows every source: its nearest image is named, a far one keeps a visible size, one out of sight gets an edge arrow', run() {
+    const colours = { bg: '#000', wall: '#888', listener: '#f80', text: '#fff' };
+    const look = (pos, type = 'euclid') => {
+      const sc = makeScene((s) => { s.world.geometry = { type, radius: 3 }; s.sources = [makeSource({ id: 'a', name: 'SRC', position: [...pos, 0, 0] })]; });
+      const c = document.createElement('canvas'); c.width = 800; c.height = 500;
+      const g = c.getContext('2d'), texts = [], fill = g.fillText.bind(g);
+      g.fillText = (t, x, y) => { texts.push(String(t)); fill(t, x, y); };
+      const info = createInsideView().draw(g, 800, 500, sc, null, { yaw: 0, pitch: 0, fov: 80 }, colours);
+      return { ...info, named: texts.filter((t) => t.startsWith('SRC ·')).length };
+    };
+    const ahead = look([0, 5, 0]), behind = look([0, -5, 0]), far = look([0, 50, 0]), curved = look([1, 2, 0.5], 'nil');
+    if (!(ahead.drawn === 1 && ahead.away === 0 && ahead.named === 1)) fail(`ahead: drawn ${ahead.drawn}, arrows ${ahead.away}, names ${ahead.named}`);
+    if (!(behind.drawn === 0 && behind.away === 1 && behind.named === 1)) fail(`behind: drawn ${behind.drawn}, arrows ${behind.away}, names ${behind.named}`);
+    if (!(far.drawn === 1 && far.named === 1)) fail(`50 m ahead: drawn ${far.drawn}, names ${far.named}`);
+    if (!(curved.drawn + curved.away >= 1 && curved.named === 1)) fail(`Nil: drawn ${curved.drawn}, arrows ${curved.away}, names ${curved.named} (the nearest image must be named even when it is not path 0)`);
+    return `ahead ${ahead.drawn}, behind → arrow ${behind.away}, Nil drawn ${curved.drawn}`;
+  } },
   { group: 'viewport', name: 'probe light: bounces between walls, crosses wrap and flip boundaries, returns round the 3-sphere, and halves over the set distance', run() {
     const out = [];
     // room: along x from x = 1 in a 7 m room the light is back after 14 m, and at 8 m it has bounced to x = 5 / 방: 14 m 뒤 제자리
@@ -910,6 +1211,38 @@ export const CHECKS = [
     for (const k of [1, 7, 23]) near(distance(sc.world, path.pts[k], [0.5, -0.3, 0.8]), k * path.step, 1e-6, `laser sample ${k}`);
     for (const line of flashShell(sc.world, [0.5, -0.3, 0.8], 1.7)) near(distance(sc.world, line.pts[5], [0.5, -0.3, 0.8]), 1.7, 1e-6, 'flash radius');
     out.push(near(brightness(30, 10), 0.125, 1e-12, 'brightness after three half-distances'));
+    return out.join('; ');
+  } },
+
+  { group: 'viewport', name: 'probe light in other views: aimed laser reaches the source, unfolded laser is straight, flash section in other axes', run() {
+    const out = [];
+    // aim: the laser sent along the shortest sight path reaches the source after that length / 조준: 레이저가 음원에 닿음
+    const eye = [1.2, 0.9, 1.1], src = [3.1, 2.6, 0.7];
+    for (const [name, edit] of [['room', (s) => { s.world.shape.type = 'room'; s.world.shape.size = [5, 4, 3]; }], ['S³', (s) => { s.world.geometry = { type: 'sphere', radius: 3 }; }], ['H³', (s) => { s.world.geometry = { type: 'hyperbolic', radius: 3 }; }], ['Nil', (s) => { s.world.geometry = { type: 'nil', radius: 3 }; }]]) {
+      const sc = makeScene(edit), hit = shortestSight(sc, eye, src);
+      if (!hit) { fail(`${name}: no sight path to the source`); continue; }
+      const end = makeTracer(sc.world, eye).point(hit.dir, hit.length), miss = distance(sc.world, end, src);
+      if (!(miss < 1e-3 * hit.length)) fail(`${name}: the aimed laser misses the source by ${miss.toExponential(2)} m`);
+      if (!(hit.length <= distance(sc.world, eye, src) * (1 + 1e-6) + 1e-9)) fail(`${name}: the aimed path ${hit.length} m is longer than the distance`);
+      out.push(`${name} ${hit.length.toFixed(3)} m`);
+    }
+    // room: the shortest path is the straight one / 방: 가장 짧은 경로는 직선
+    const room = makeScene((s) => { s.world.shape.type = 'room'; s.world.shape.size = [5, 4, 3]; });
+    near(shortestSight(room, eye, src).length, Math.hypot(1.9, 1.7, -0.4), 1e-9, 'room aim length');
+    // unfolded: no folding, a straight line out of the cell / 펼쳐 보기: 접지 않은 직선
+    const dir = [0.6, 0.64, 0.48], path = laserPath(room.world, eye, dir, 4, { unfold: true });
+    for (const k of [10, 150, 199]) { const p = path.pts[k], s = k * path.step; near(Math.hypot(p[0] - eye[0] - s * dir[0], p[1] - eye[1] - s * dir[1], p[2] - eye[2] - s * dir[2]), 0, 1e-9, `unfolded laser sample ${k}`); }
+    if (path.cut.some((c) => c)) fail('the unfolded laser has cuts');
+    // 4 axes, x y w shown: the section is at radius r, keeps z, and the laser keeps w / 4축: 단면의 반지름, z 유지, 레이저의 w 유지
+    const w4 = makeScene((s) => { s.world.dimension = 4; s.world.shape.type = 'free'; });
+    const o4 = [0.5, -1, 0.7, 2.2];
+    for (const line of flashShell(w4.world, o4, 1.3, { axes: [0, 1, 3] })) for (const p of [line.pts[3], line.pts[17]]) {
+      near(Math.hypot(p[0] - o4[0], p[1] - o4[1], p[2] - o4[2], p[3] - o4[3]), 1.3, 1e-9, '4-D flash radius');
+      near(p[2], o4[2], 1e-12, '4-D flash: dropped z kept');
+    }
+    const l4 = laserPath(w4.world, o4, dir, 2);
+    near(l4.pts[40][3], 2.2, 1e-12, '4-D laser keeps w');
+    out.push('unfolded laser straight; 4-D flash section and laser right');
     return out.join('; ');
   } },
 
@@ -965,6 +1298,29 @@ export const CHECKS = [
   } },
 
   // ───────────────────────────── viewport camera
+  { group: 'viewport', name: 'axes: C(n, 3) choices of three; what the picture shows and what the ring tells add up to the true distance', run() {
+    for (const [n, count] of [[3, 1], [4, 4], [5, 10]]) if (axisTriples(n).length !== count) fail(`${n} axes: ${axisTriples(n).length} choices, expected ${count}`);
+    const a = [0.4, -1.2, 2.5, 0.7, -3.1], b = [2.0, 0.3, -0.5, -1.4, 0.9];
+    const full = Math.hypot(...a.map((v, i) => v - b[i]));
+    let worst = 0;
+    for (const S of axisTriples(5)) {
+      const dropped = droppedAxes(S, 5);
+      if ([...S, ...dropped].sort().join() !== '0,1,2,3,4') fail(`shown ${S} and dropped ${dropped} are not all five axes`);
+      const p = displayPoint(a, S), q = displayPoint(b, S), off = droppedOffset(a, b, dropped);
+      worst = Math.max(worst, Math.abs(Math.hypot(Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]), off.dist) - full));
+    }
+    if (worst > 1e-12) fail(`shown and dropped parts miss the true distance by ${worst}`);
+    const xyz = displayPoint(a, [0, 1, 2]);
+    if (xyz[0] !== a[0] || xyz[1] !== a[1] || xyz[2] !== a[2]) fail('x y z is not the picture as it was');
+    if (displayPoint([1, 2, 3], [0, 1, 3])[2] !== 0) fail('a point without w is not drawn at w = 0');
+    if (validAxes([0, 1, 4], 4).join() !== '0,1,2' || validAxes([0, 1, 3], 4).join() !== '0,1,3') fail('a choice outside the world\'s axes is not refused');
+    const curved = defaultScene().world; curved.dimension = 5; curved.geometry.type = 'sphere';
+    const flat = defaultScene().world; flat.dimension = 4.2;
+    if (axisCount(curved) !== 3 || axisCount(flat) !== 5) fail(`axis count: curved ${axisCount(curved)}, dimension 4.2 ${axisCount(flat)}`);
+    const off = droppedOffset([0, 0, 0, -2, 0.5], [0, 0, 0, 0, 0], [3, 4]);
+    if (off.sign !== -1) fail('the sign is not that of the larger part');
+    return `1, 4, 10 choices for 3, 4, 5 axes; ten views of two points in five axes: worst error ${worst.toExponential(1)}`;
+  } },
   { group: 'viewport', name: 'camera: top view is the old map (x right, y up); a pixel\'s line of sight passes through the point drawn there', run() {
     const cam = makeCamera();
     Object.assign(cam, VIEWS.top, { ortho: true, target: [3, 2, 0], distance: 10 });
@@ -1069,6 +1425,29 @@ export const CHECKS = [
     out.push(`τ → 0 over a hyperbolic plane ${lim.toExponential(1)}`);
     return `difference from the named geometry, as a fraction of the peak: ${out.join(', ')}`;
   } },
+  { group: 'fibered', name: 'blend between geometries: both ends are the named geometries, the middle is the midpoint of (κ, τ), H³ and Sol cannot be blended', run() {
+    const R = 4, src = [1.4, 2.2, 7], lis = [0.6, -0.8, 0.5];
+    const mk = (geometry) => makeScene((s) => { s.world.geometry = { ...s.world.geometry, ...geometry }; s.listener.position = [...lis, 0, 0]; s.listener.yaw = 20; s.render.irLength = 0.25; });
+    const diff = (a, b) => { let e = 0, m = 0; for (let ch = 0; ch < 2; ch++) for (let i = 0; i < Math.min(a[ch].length, b[ch].length); i++) { e = Math.max(e, Math.abs(a[ch][i] - b[ch][i])); m = Math.max(m, Math.abs(a[ch][i])); } return e / m; };
+    const out = [];
+    // tolerances as in the check above; Nil's own solver differs from the (κ, τ) one by ~1e-3, S³ by its sampling / 위 점검과 같은 허용치
+    // S³ is compared with the round sphere κ = 4τ², τ = 1/R of the plane: its own chart (distance from the origin) puts
+    // the same coordinates elsewhere / S³은 평면 위의 둥근 구면과 비교 (원래 S³은 좌표계가 다름)
+    for (const [type, other, tol] of [['euclid', 'nil', 1e-6], ['sphere', 's2r', 1e-9], ['s2r', 'h2r', 1e-9], ['h2r', 'sl2', 1e-9], ['nil', 'euclid', 2e-3], ['sl2', 'sphere', 1e-6]]) {
+      const native = irOf(mk(type === 'sphere' ? { type: 'fibered', kappa: 4 / (R * R), tau: 1 / R } : { type, radius: R }), src);
+      const a = diff(native, irOf(mk({ type: 'fibered', radius: R, blend: { on: true, from: type, to: other, t: 0 } }), src));
+      const b = diff(native, irOf(mk({ type: 'fibered', radius: R, blend: { on: true, from: other, to: type, t: 1 } }), src));
+      if (!(a < tol && b < tol)) fail(`${type}: start ${a.toExponential(2)}, end ${b.toExponential(2)} of the peak`);
+      out.push(`${type} ${Math.max(a, b).toExponential(1)}`);
+    }
+    const mid = normalizeScene(mk({ type: 'fibered', radius: R, blend: { on: true, from: 'sphere', to: 'sl2', t: 0.5 } })).world.geometry;
+    const p = blendPoint('sphere', R), q = blendPoint('sl2', R);
+    if (Math.abs(mid.kappa - (p[0] + q[0]) / 2) > 1e-12 || Math.abs(mid.tau - (p[1] + q[1]) / 2) > 1e-12) fail(`midpoint S³–SL₂R~ is (${mid.kappa}, ${mid.tau})`);
+    for (const type of ['hyperbolic', 'sol']) if (normalizeScene(mk({ type, blend: { on: true, from: 'euclid', to: 'nil', t: 0.5 } })).world.geometry.blend.on) fail(`${type} kept a blend`);
+    const bad = normalizeScene(mk({ type: 'fibered', blend: { on: true, from: 'sol', to: 'hyperbolic', t: 3 } })).world.geometry.blend;
+    if (bad.from !== 'euclid' || bad.to !== 'nil' || bad.t !== 1) fail(`H³ / Sol as ends were not refused: ${JSON.stringify(bad)}`);
+    return `difference of the ends from the named geometry, as a fraction of the peak: ${out.join(', ')}; midpoint exact; H³, Sol refused`;
+  } },
   { group: 'fibered', name: 'κ = 4τ² is the round 3-sphere of radius 1/τ: arrivals at d and 2πR − d + laps, gain ±1/(R·sin(d/R)), nothing else', run() {
     const tau = 0.1, R = 1 / tau;
     const sc = makeScene((s) => { s.world.geometry = { type: 'fibered', kappa: 4 * tau * tau, tau }; s.listener.position = [0.6, -0.8, 0.5, 0, 0]; s.render.irLength = 0.75; });
@@ -1151,6 +1530,551 @@ export const CHECKS = [
     for (let c = 0; c < 2; c++) for (let i = 0; i < Math.min(x[c].length, y[c].length); i++) { err = Math.max(err, Math.abs(x[c][i] - y[c][i])); peak = Math.max(peak, Math.abs(x[c][i])); }
     if (!(peak > 1e-3 && err < 1e-2 * peak)) fail(`moving and fixed differ by ${(err / peak).toExponential(2)}`);
     return `moving vs fixed ${(err / peak).toExponential(1)} of the peak`;
+  } },
+
+  // ───────────────────────────── curved geometry × flat axis (four dimensions)
+  { group: 'lift', name: 'basis: with focal lines and n = 4 every dimension term has a copy turned by 90°, and S²×R a half-order level for its foci; a scene from before has no flat axis', run() {
+    const mk = (flatAxes) => prepare(makeScene((s) => { s.world.geometry = { type: 's2r', radius: 3, flatAxes }; })).basis;
+    const b3 = mk(0), b4 = mk(1);
+    // modes = 2·terms·(1 + halves): as it is and turned, plain and half-order (engine/focus.js) / 그대로·돌림 × 보통·반차수
+    if (b3.n !== 3 || b3.terms !== 1 || b3.halves !== 1 || b3.modes !== 4 || b4.n !== 4 || b4.terms !== 2 || b4.modes !== 8) fail(`n ${b3.n} terms ${b3.terms} modes ${b3.modes}; lifted n ${b4.n} terms ${b4.terms} modes ${b4.modes}`);
+    const resp = (h, f) => { let re = 0, im = 0; const w = (2 * Math.PI * f) / SR; for (let i = 0; i < h.length; i++) { re += h[i] * Math.cos(w * i); im += h[i] * Math.sin(w * i); } return [re, im]; }; // a delay is e^{+iωτ}, as in engine/basis.js / 지연을 e^{+iωτ}로 쓰는 규약
+    const out = [];
+    for (const f of [300, 1000, 4000]) for (const d of [0, 1]) {
+      const [ar, ai] = resp(b4.kernels[d], f), [br, bi] = resp(b4.kernels[d + 2], f);
+      // turned = −i × plain / 돌린 것 = −i × 그대로인 것
+      const qr = (br * ar + bi * ai) / (ar * ar + ai * ai), qi = (bi * ar - br * ai) / (ar * ar + ai * ai);
+      if (!(Math.abs(qr) < 5e-3 && Math.abs(qi + 1) < 5e-3)) fail(`term ${d} at ${f} Hz: turned / plain = ${qr.toFixed(4)} ${qi.toFixed(4)}i, expected −i`);
+      if (d === 0 && f === 1000) out.push(`turned / plain at 1 kHz = ${qr.toFixed(4)} ${qi.toFixed(4)}i`);
+    }
+    const old = defaultScene(); old.world.geometry = { type: 'nil', radius: 5 };
+    const n = normalizeScene(JSON.parse(JSON.stringify(old)));
+    if (n.world.geometry.flatAxes !== 0 || axisCount(n.world) !== 3) fail('a file without flatAxes must stay three-dimensional');
+    const lifted = normalizeScene(JSON.parse(serializeScene(makeScene((s) => { s.world.geometry = { type: 'nil', radius: 5, flatAxes: 1 }; }))));
+    const flat = makeScene((s) => { s.world.geometry = { type: 'euclid', flatAxes: 1 }; });
+    if (lifted.world.geometry.flatAxes !== 1 || axisCount(lifted.world) !== 4 || axisCount(flat.world) !== 3 || prepare(flat).basis.n !== 3) fail('flatAxes: kept through a save for a curved world, ignored for a flat one');
+    return `${out.join('; ')}; old file → 3 coordinates, saved lifted world → 4, flat world ignores the field`;
+  } },
+  { group: 'lift', name: 'geometry × line becomes flat four-dimensional space as the radius grows (all eight geometries, source off along w)', run() {
+    const lis = [0.4, -0.3, 0.2, 0.5, 0], src = [1.6, 2.7, 0.9, -1.2];
+    const flat = sum2(irOf(makeScene((sc) => { sc.world.dimension = 4; sc.render.irLength = 0.1; sc.listener.position = lis; }), src));
+    const pf = peakOf(flat);
+    near(pf.index, (Math.hypot(1.2, 3, 0.7, 1.7) / C) * SR, 1.5, 'flat n = 4 arrival [samples]');
+    const out = [];
+    for (const geometry of [{ type: 'sphere', radius: 1e5 }, { type: 'hyperbolic', radius: 1e5 }, { type: 's2r', radius: 1e5 }, { type: 'h2r', radius: 1e5 }, { type: 'nil', radius: 1e5 }, { type: 'sl2', radius: 1e5 }, { type: 'sol', radius: 1e5 }, { type: 'fibered', kappa: 0, tau: 0 }]) {
+      const h = sum2(irOf(makeScene((sc) => { sc.world.geometry = { ...geometry, flatAxes: 1 }; sc.render.irLength = 0.1; sc.listener.position = lis; }), src));
+      let err = 0;
+      for (let i = 0; i < Math.min(h.length, flat.length, pf.index + 2000); i++) err = Math.max(err, Math.abs(h[i] - flat[i]));
+      if (!(err < 3e-4 * pf.value)) fail(`${geometry.type} × line: differs from flat n = 4 by ${(err / pf.value).toExponential(2)} of the peak`);
+      out.push(`${geometry.type} ${(err / pf.value).toExponential(1)}`);
+    }
+    return `difference from flat n = 4, as a part of the peak: ${out.join(', ')}`;
+  } },
+  { group: 'lift', name: 'S³×E: the path sum agrees with the mode sum Σ m·sin(mχ)/(2π²R³·sin χ)·i·e^{ik|h|}/(2k), k² = ω²/c² − m²/R² (exact reference)', run() {
+    // Source straight ahead: pressure = (L + R)/√2. Both sides damped by e^{−γt}. The engine's unit is the flat
+    // four-dimensional far field at (1 m, 1 kHz): response = G₄ · 2·(2π)^{3/2}/√k_ref. / 엔진의 단위: (1 m, 1 kHz)의 평탄 4차원 원거리장
+    const gam = 40, norm = (2 * Math.pow(2 * Math.PI, 1.5)) / Math.sqrt((2 * Math.PI * 1000) / C);
+    const out = [];
+    let worst = 0;
+    for (const [R, chi, h, freqs] of [[3, 1.0, 2, [400, 1000, 1600]], [3, 2.4, 0.7, [500, 1500]], [5, 0.3, 4, [300, 800]], [2, 1.7, 0, [600]]]) {
+      const sc = makeScene((s) => { s.world.geometry = { type: 'sphere', radius: R, flatAxes: 1 }; s.world.medium.lowCut = 0.5; s.render.irLength = 0.4; });
+      const ch = irOf(sc, [0, R * chi, 0, h]);
+      for (const f of freqs) {
+        const w = 2 * Math.PI * f;
+        let re = 0, im = 0;
+        for (let i = 0; i < ch[0].length; i++) { const v = (ch[0][i] + ch[1][i]) * Math.SQRT1_2 * Math.exp((-gam * i) / SR); re += v * Math.cos((w * i) / SR); im += v * Math.sin((w * i) / SR); }
+        let mr = 0, mi = 0;
+        const k2r = (w * w - gam * gam) / (C * C), k2i = (2 * w * gam) / (C * C);
+        for (let m = 1; m < 200000; m++) {
+          const ar = k2r - (m / R) ** 2, mod = Math.hypot(ar, k2i);
+          const kr = Math.sqrt((mod + ar) / 2), ki = Math.sqrt((mod - ar) / 2); // √ with positive imaginary part / 허수부가 양인 제곱근
+          const e = Math.exp(-ki * h), er = e * Math.cos(kr * h), ei = e * Math.sin(kr * h);
+          const den = 2 * (kr * kr + ki * ki); // i·e^{ikh}/(2k)
+          const tr = (-(ei * kr - er * ki)) / den, ti = (er * kr + ei * ki) / den;
+          const cm = (m * Math.sin(m * chi)) / (2 * Math.PI * Math.PI * R * R * R * Math.sin(chi));
+          // h = 0: the terms fall off as 1/m only; the sum is taken as its Abel limit (weights e^{−εm}) / h = 0이면 아벨 합
+          const wt = h > 0 ? 1 : Math.exp(-m * 2e-4);
+          mr += cm * tr * wt; mi += cm * ti * wt;
+          if (h > 0 ? ki * h > 40 : m * 2e-4 > 30) break;
+        }
+        mr *= norm; mi *= norm;
+        const err = Math.hypot(re - mr, im - mi) / Math.hypot(mr, mi);
+        worst = Math.max(worst, err);
+        if (!(err < 0.02)) fail(`R ${R} m, χ ${chi} rad, h ${h} m, ${f} Hz: path sum ${re.toExponential(3)} ${im.toExponential(3)}i, mode sum ${mr.toExponential(3)} ${mi.toExponential(3)}i (${(err * 100).toFixed(1)} % apart)`);
+      }
+      out.push(`R ${R} m, χ ${chi} rad, h ${h} m at ${freqs.join(', ')} Hz`);
+    }
+    return `${out.join('; ')}: within ${(worst * 100).toFixed(2)} %`;
+  } },
+  { group: 'lift', name: 'S²×E² and H²×E²: z and w together are a flat plane, so only √(Δz² + Δw²) matters — focal lines included', run() {
+    const out = [];
+    for (const [geometry, ell] of [[{ type: 's2r', radius: 3 }, 2.2], [{ type: 'h2r', radius: 3 }, 2.2], [{ type: 'fibered', kappa: 0.2, tau: 0 }, 1.9]]) {
+      const sc = makeScene((s) => { s.world.geometry = { ...geometry, flatAxes: 1 }; s.render.irLength = 0.25; });
+      const a = sum2(irOf(sc, [0, ell, 1.2, 1.6])), b = sum2(irOf(sc, [0, ell, 2, 0])), c = sum2(irOf(sc, [0, ell, 0, -2]));
+      const p = peakOf(a);
+      let err = 0;
+      for (let i = 0; i < Math.min(a.length, b.length, c.length); i++) err = Math.max(err, Math.abs(a[i] - b[i]), Math.abs(a[i] - c[i]));
+      if (!(p.value > 1e-3 && err < 1e-4 * p.value)) fail(`${geometry.type}: (Δz, Δw) = (1.2, 1.6), (2, 0) and (0, −2) differ by ${(err / p.value).toExponential(2)} of the peak`);
+      const paths = sourceIR(prepare(sc), Float64Array.of(0, ell, 1.2, 1.6, 0)).used;
+      out.push(`${geometry.type}: ${paths} paths, the three agree within ${(err / p.value).toExponential(1)}`);
+    }
+    return out.join('; ');
+  } },
+  { group: 'lift', name: 'geometry × line: each path is its 3-D shadow tilted along w (L² = ℓ² + h², shadow ends above the source); exchange, moving source, quotient spaces', run() {
+    const out = [];
+    const types = ['sphere', 'hyperbolic', 's2r', 'h2r', 'nil', 'sl2', 'sol'];
+    for (const type of types) {
+      let worst = 0, n = 0;
+      for (const [lis, src] of [[[1.2, -0.7, 0.4, 0.3], [-1.5, 2.1, 3, -1.4]], [[0, 0, 0, 0], [2, 1, -1.5, 2.5]], [[-0.8, 1.1, 2, -2], [1.4, 0.3, 40, 6]]]) {
+        const sc = makeScene((s) => { s.world.geometry = { type, radius: 3, flatAxes: 1 }; s.listener.position = [...lis, 0]; s.render.irLength = 0.5; });
+        const w3 = { ...sc.world, geometry: { ...sc.world.geometry, flatAxes: 0 } };
+        const ctx = prepare(sc), P = sourceIR(ctx, Float64Array.of(...src, 0)).paths, h = src[3] - lis[3];
+        for (let i = 0; i < P.count; i++) {
+          let live = false; for (let k = 0; k < ctx.basis.K; k++) if (P.gain[i * ctx.basis.K + k] !== 0) live = true;
+          if (!live) continue;
+          const L = P.delay[i] * C, d = [P.dir[i * 3], P.dir[i * 3 + 1], P.dir[i * 3 + 2]], q = Math.hypot(...d), ell = L * q;
+          if (Math.abs(L * L - ell * ell - h * h) > 1e-5 * L * L) fail(`${type}: path ${i}: L ${L}, shadow ${ell}, h ${h}`);
+          const end = expMap(w3, lis, d.map((v) => v / q), ell);
+          const miss = distance(w3, end, src);
+          const slack = ['hyperbolic', 'h2r', 'sl2'].includes(type) ? 3e-7 * 3 * Math.sinh(ell / 3) : 0;
+          n++; worst = Math.max(worst, (miss - slack) / L);
+          if (!(miss < 2e-5 * Math.max(1, L) + slack)) fail(`${type}: shadow of path ${i} (length ${ell.toFixed(2)} m) ends ${miss.toExponential(2)} m from the source`);
+        }
+      }
+      // exchange: one arrival inside the window, compared by its energy (the pan differs, the energy does not) / 교환: 창 안의 한 도착을 에너지로 비교
+      const mk = (lis) => makeScene((s) => { s.world.geometry = { type, radius: 4, flatAxes: 1 }; s.listener.position = [...lis, 0]; s.render.irLength = 0.03; });
+      const p = [1.2, -2, 0.6, 0.8], q = [-3, 1.5, 2.2, -1.1];
+      const energy = (ch) => { let e = 0; for (const c of ch) for (let i = 0; i < 3000; i++) e += (c[i] || 0) ** 2; return Math.sqrt(e); };
+      const a = irOf(mk(p), q), b = irOf(mk(q), p);
+      if (!(energy(a) > 1e-3 && Math.abs(energy(a) - energy(b)) < 1e-3 * energy(a)) || Math.abs(peakOf(sum2(a)).index - peakOf(sum2(b)).index) > 1) fail(`${type}: energy ${energy(a)} one way, ${energy(b)} the other`);
+      out.push(`${type}: ${n} paths, shadows within ${Math.max(0, worst).toExponential(1)} of the length, exchange ${(Math.abs(energy(a) - energy(b)) / energy(a)).toExponential(1)}`);
+    }
+    for (const geometry of [{ type: 'nil', radius: 4 }, { type: 'sphere', radius: 4 }, { type: 'fibered', kappa: 0.04, tau: 0.07 }]) {
+      const q = [-3, 1.5, 2.2, -1.1];
+      const base = (motion) => { const sc = defaultScene(); sc.world.geometry = { ...geometry, flatAxes: 1 }; sc.world.shape.type = 'free'; sc.render.irLength = 0.15; return withSource(sc, q, { type: 'sweep', params: { duration: 0.1, f0: 100, f1: 6000 } }, { motion }); };
+      const x = renderScene(base({ type: 'fixed' }), new Map()).channels, y = renderScene(base({ type: 'line', to: [...q, 0], duration: 1, start: 0 }), new Map()).channels;
+      let err = 0, peak = 0;
+      for (let c = 0; c < 2; c++) for (let i = 0; i < Math.min(x[c].length, y[c].length); i++) { err = Math.max(err, Math.abs(x[c][i] - y[c][i])); peak = Math.max(peak, Math.abs(x[c][i])); }
+      if (!(peak > 1e-3 && err < 1e-2 * peak)) fail(`${geometry.type}: moving and fixed differ by ${(err / peak).toExponential(2)}`);
+      out.push(`${geometry.type} moving vs fixed ${(err / peak).toExponential(1)}`);
+    }
+    // projective space × line: every path of the quotient, tilted / 사영 공간 × 직선
+    const proj = (flatAxes) => { const s = makeScene((x) => { x.world.geometry = { type: 'sphere', radius: 6, flatAxes }; x.world.shape.type = 'group'; x.listener.position = [0.5, -0.3, 0.2, 1, 0]; x.render.irLength = 0.2; }); s.world.shape.generators = groupPresets(s.world).projective; return prepare(s); };
+    const c3 = proj(0), c4 = proj(1), src = Float64Array.of(1, 2, -0.5, -2, 0);
+    const P3 = c3.provider.evaluate(src, allocPaths(c3.provider.count, c3.basis.K)), P4 = c4.provider.evaluate(src, allocPaths(c4.provider.count, c4.basis.K));
+    if (P3.count !== P4.count || P3.count < 4) fail(`projective space: ${P3.count} paths, lifted ${P4.count}`);
+    for (let i = 0; i < P3.count; i++) if (Math.abs(P4.delay[i] * C - Math.hypot(P3.delay[i] * C, 3)) > 1e-9 * P3.delay[i] * C + 1e-9) fail(`projective space × line: path ${i} is ${P4.delay[i] * C} m, shadow ${P3.delay[i] * C} m`);
+    out.push(`projective space × line: ${P4.count} paths, each √(ℓ² + 3²)`);
+    return out.join('; ');
+  } },
+
+  { group: 'lift', name: 'listener\'s view keeps the focal-line count of each image (S²×R: 0 for the near side, 1 from the far side, 2 after a lap)', run() {
+    const sc = makeScene((s) => { s.world.geometry = { type: 's2r', radius: 3 }; });
+    const sight = sightProvider(sc, [0, 0, 0]), im = sight.images([0, 2, 0.5], new Float64Array(sight.count * 5));
+    const seen = [];
+    for (let i = 0; i < sight.count; i++) if (im[i * 5 + 4] !== 0) seen.push([im[i * 5 + 3], sight.phase(i)]);
+    seen.sort((a, b) => a[0] - b[0]);
+    const want = [[2, 0], [6 * Math.PI - 2, 1], [6 * Math.PI + 2, 2], [12 * Math.PI - 2, 3]];
+    for (let i = 0; i < want.length; i++) {
+      near(seen[i][0], Math.hypot(want[i][0], 0.5), 1e-6, `image ${i} path length [m]`);
+      if (seen[i][1] !== want[i][1]) fail(`image ${i}: ${seen[i][1]} focal lines (mod 4), expected ${want[i][1]}`);
+    }
+    return `first four images at ${seen.slice(0, 4).map((r) => `${r[0].toFixed(2)} m: ${r[1]}`).join(', ')}`;
+  } },
+
+  // ───────────────────────────── surface × surface (four dimensions)
+  { group: 'surfaces', name: 'surface × surface: flat when both curvatures vanish; κ₂ = 0 is the (κ, τ = 0) plane × a flat axis; swapping the two surfaces changes nothing', run() {
+    const lis = [0.4, -0.3, 0.2, 0.5, 0], src = [1.6, 2.7, 0.9, -1.2];
+    const ir = (geometry, dimension = 3) => sum2(irOf(makeScene((sc) => { sc.world.geometry = geometry; sc.world.dimension = dimension; sc.render.irLength = 0.2; sc.listener.position = lis; }), src));
+    const diff = (a, b) => { const p = peakOf(a); let e = 0; for (let i = 0; i < Math.min(a.length, b.length); i++) e = Math.max(e, Math.abs(a[i] - b[i])); if (Math.abs(a.length - b.length) > 4096) e = Infinity; return e / p.value; };
+    const out = [];
+    const e0 = diff(ir({ type: 'euclid' }, 4), ir({ type: 'surfaces', kappa: 0, kappa2: 0 }));
+    if (!(e0 < 1e-6)) fail(`κ₁ = κ₂ = 0 differs from flat n = 4 by ${e0.toExponential(2)} of the peak`);
+    out.push(`flat: ${e0.toExponential(1)}`);
+    for (const kappa of [0.2, -0.15]) {
+      const e = diff(ir({ type: 'fibered', kappa, tau: 0, flatAxes: 1 }), ir({ type: 'surfaces', kappa, kappa2: 0 }));
+      if (!(e < 1e-4)) fail(`κ₁ = ${kappa}, κ₂ = 0 differs from the (κ, 0) plane × line by ${e.toExponential(2)} of the peak`);
+      out.push(`κ₁ = ${kappa}, κ₂ = 0 vs ${kappa > 0 ? 'S²×E²' : 'H²×E²'} of the lift: ${e.toExponential(1)}`);
+    }
+    // (x, y) ↔ (z, w) with κ₁ ↔ κ₂: the same paths in another order / 두 곡면을 맞바꾸면 같은 경로
+    const paths = (kappa, kappa2, l, s) => {
+      const ctx = prepare(makeScene((sc) => { sc.world.geometry = { type: 'surfaces', kappa, kappa2 }; sc.render.irLength = 0.3; sc.listener.position = l; }));
+      const P = ctx.provider.evaluate(Float64Array.from(s), allocPaths(ctx.provider.count, ctx.basis.K)), rows = [];
+      for (let i = 0; i < P.count; i++) { let g = 0; for (let k = 0; k < ctx.basis.K; k++) g += P.gain[i * ctx.basis.K + k] * (k + 1); rows.push([P.delay[i], g]); }
+      return rows.sort((p, q) => p[0] - q[0] || p[1] - q[1]);
+    };
+    const A = paths(0.3, -0.1, [0.4, -0.3, 0.2, 0.5, 0], [1.6, 2.7, 0.9, -1.2, 0]), B = paths(-0.1, 0.3, [0.2, 0.5, 0.4, -0.3, 0], [0.9, -1.2, 1.6, 2.7, 0]);
+    if (A.length !== B.length || A.length < 4) fail(`swap: ${A.length} paths one way, ${B.length} the other`);
+    for (let i = 0; i < A.length; i++) if (Math.abs(A[i][0] - B[i][0]) > 1e-9 || Math.abs(A[i][1] - B[i][1]) > 1e-5 * Math.abs(A[i][1]) + 1e-12) fail(`swap: path ${i} is ${A[i]} one way, ${B[i]} the other`);
+    out.push(`S²×H² = H²×S² with the coordinates swapped: ${A.length} paths`);
+    const old = normalizeScene(JSON.parse(JSON.stringify({ ...defaultScene(), world: { ...defaultScene().world, geometry: { type: 'fibered', kappa: 0.1, tau: 0.1 } } })));
+    const kept = normalizeScene(JSON.parse(serializeScene(makeScene((s) => { s.world.geometry = { type: 'surfaces', kappa: 0.3, kappa2: -0.2, flatAxes: 1 }; }))));
+    if (old.world.geometry.kappa2 !== 0.04 || axisCount(old.world) !== 3 || kept.world.geometry.type !== 'surfaces' || kept.world.geometry.kappa2 !== -0.2 || axisCount(kept.world) !== 4 || prepare(kept).basis.n !== 4) fail('scene: kappa2 default / round trip / four coordinates');
+    return `${out.join('; ')}; scene file keeps both curvatures, four coordinates`;
+  } },
+  { group: 'surfaces', name: 'S²×S²: the path sum agrees with the double mode sum Σ (2l₁+1)(2l₂+1)·P(cos θ₁)·P(cos θ₂)/(16π²R₁²R₂²·(λ − k²)) (exact reference)', run() {
+    // Both sides damped by e^{−γt}. The mode sum is smoothed by e^{−ελ} (a source a few cm wide) so that it converges;
+    // away from the source that multiplies it by e^{−εk²} exactly, which is taken out again. Unit as for S³×E.
+    // 모드 합은 e^{−ελ}로 다듬어 수렴시키고(몇 cm 크기의 음원), 음원 밖에서는 그것이 정확히 e^{−εk²}배이므로 다시 나눔
+    const gam = 40, eps = 1e-3, norm = (2 * Math.pow(2 * Math.PI, 1.5)) / Math.sqrt((2 * Math.PI * 1000) / C);
+    const out = [];
+    let worst = 0;
+    for (const [R1, t1, R2, t2, freqs] of [[3, 1.0, 4, 0.8, [400, 1000]], [3, 2.4, 3, 0.5, [500, 1500]], [5, 0.3, 2.5, 2.0, [300, 800]]]) {
+      const sc = makeScene((s) => { s.world.geometry = { type: 'surfaces', kappa: 1 / (R1 * R1), kappa2: 1 / (R2 * R2) }; s.world.medium.lowCut = 0.5; s.render.irLength = 0.4; });
+      const ch = irOf(sc, [0, R1 * t1, R2 * t2, 0]);
+      const legendre = (x, n) => { const p = new Float64Array(n); p[0] = 1; p[1] = x; for (let l = 1; l < n - 1; l++) p[l + 1] = ((2 * l + 1) * x * p[l] - l * p[l - 1]) / (l + 1); return p; };
+      const n1 = Math.ceil(R1 * Math.sqrt(32 / eps)), n2 = Math.ceil(R2 * Math.sqrt(32 / eps));
+      const a = legendre(Math.cos(t1), n1).map((p, l) => ((2 * l + 1) * p) / (4 * Math.PI * R1 * R1)), b = legendre(Math.cos(t2), n2).map((p, l) => ((2 * l + 1) * p) / (4 * Math.PI * R2 * R2));
+      for (const f of freqs) {
+        const w = 2 * Math.PI * f;
+        let re = 0, im = 0;
+        for (let i = 0; i < ch[0].length; i++) { const v = (ch[0][i] + ch[1][i]) * Math.SQRT1_2 * Math.exp((-gam * i) / SR); re += v * Math.cos((w * i) / SR); im += v * Math.sin((w * i) / SR); }
+        const k2r = (w * w - gam * gam) / (C * C), k2i = (2 * w * gam) / (C * C);
+        let sr = 0, si = 0;
+        for (let l1 = 0; l1 < n1; l1++) {
+          const u = ((l1 + 0.5) / R1) ** 2;
+          for (let l2 = 0; l2 < n2; l2++) {
+            const lam = u + ((l2 + 0.5) / R2) ** 2;
+            if (eps * lam > 32) break;
+            const dr = lam - k2r, den = dr * dr + k2i * k2i, wt = a[l1] * b[l2] * Math.exp(-eps * lam); // 1/(λ − k²) = (dr + i·k2i)/den
+            sr += (wt * dr) / den; si += (wt * k2i) / den;
+          }
+        }
+        // × e^{+εk²} × norm
+        const g = Math.exp(eps * k2r) * norm, cr = g * Math.cos(eps * k2i), ci = g * Math.sin(eps * k2i);
+        const mr = sr * cr - si * ci, mi = sr * ci + si * cr;
+        const err = Math.hypot(re - mr, im - mi) / Math.hypot(mr, mi);
+        worst = Math.max(worst, err);
+        out.push(`R ${R1}, ${R2} m, θ ${t1}, ${t2} rad, ${f} Hz: ${(err * 100).toFixed(2)} %`);
+        if (!(err < 0.03)) fail(`R ${R1}, ${R2} m, θ ${t1}, ${t2} rad, ${f} Hz: path sum ${re.toExponential(3)} ${im.toExponential(3)}i, mode sum ${mr.toExponential(3)} ${mi.toExponential(3)}i (${(err * 100).toFixed(1)} % apart)`);
+      }
+    }
+    return `${out.join('; ')}: within ${(worst * 100).toFixed(2)} %`;
+  } },
+  { group: 'surfaces', name: 'S²×S² on and near the focal surfaces (one sphere or both at once): the path sum (uniform form, engine/focus.js) agrees with the double mode sum', run() {
+    // As the S²×S² check above, with the pressure measured without ears (the sub-paths come from every side of the focus).
+    const gam = 40, eps = 1e-3, norm = (2 * Math.pow(2 * Math.PI, 1.5)) / Math.sqrt((2 * Math.PI * 1000) / C);
+    const out = [];
+    let worst = 0;
+    // Exactly on a focal surface S²×S² is off by several %: only the first focus pair of each sphere has the uniform
+    // form, the later laps keep the geometric arrivals floored at 5 cm (engine/surfaces.js). Rψ = 0.25 m is in the
+    // blend (W = 0.3 m with two spheres), where geometric acoustics' own error at 300 Hz shows.
+    // 초점면 바로 위: 첫 쌍만 균일 근사이고 뒤 바퀴는 5 cm 바닥의 기하 음향이라 몇 % 어긋남. 0.25 m는 섞는 구간.
+    for (const [R1, t1, R2, t2, freqs, tol] of [[3, Math.PI, 4, 0.8, [300, 1000], 0.08], [3, Math.PI - 0.02, 4, 0.8, [300, 1000], 0.02], [3, Math.PI - 0.03, 4, Math.PI - 0.02, [300, 1000], 0.02], [3, 0.8, 2.5, Math.PI - 0.1, [300, 1000], 0.06]]) {
+      const sc = makeScene((s) => { s.world.geometry = { type: 'surfaces', kappa: 1 / (R1 * R1), kappa2: 1 / (R2 * R2) }; s.render.irLength = 0.4; });
+      const ch = pressureOf(sc, [0, R1 * t1, R2 * t2, 0]);
+      const legendre = (x, n) => { const p = new Float64Array(n); p[0] = 1; p[1] = x; for (let l = 1; l < n - 1; l++) p[l + 1] = ((2 * l + 1) * x * p[l] - l * p[l - 1]) / (l + 1); return p; };
+      const n1 = Math.ceil(R1 * Math.sqrt(32 / eps)), n2 = Math.ceil(R2 * Math.sqrt(32 / eps));
+      const a = legendre(Math.cos(t1), n1).map((p, l) => ((2 * l + 1) * p) / (4 * Math.PI * R1 * R1)), b = legendre(Math.cos(t2), n2).map((p, l) => ((2 * l + 1) * p) / (4 * Math.PI * R2 * R2));
+      const errs = [];
+      for (const f of freqs) {
+        const [re, im] = dampedResponse(ch, f, gam);
+        const w = 2 * Math.PI * f, k2r = (w * w - gam * gam) / (C * C), k2i = (2 * w * gam) / (C * C);
+        let sr = 0, si = 0;
+        for (let l1 = 0; l1 < n1; l1++) {
+          const u = ((l1 + 0.5) / R1) ** 2;
+          for (let l2 = 0; l2 < n2; l2++) {
+            const lam = u + ((l2 + 0.5) / R2) ** 2;
+            if (eps * lam > 32) break;
+            const dr = lam - k2r, den = dr * dr + k2i * k2i, wt = a[l1] * b[l2] * Math.exp(-eps * lam);
+            sr += (wt * dr) / den; si += (wt * k2i) / den;
+          }
+        }
+        const g = Math.exp(eps * k2r) * norm, cr = g * Math.cos(eps * k2i), ci = g * Math.sin(eps * k2i);
+        const mr = sr * cr - si * ci, mi = sr * ci + si * cr;
+        const err = Math.hypot(re - mr, im - mi) / Math.hypot(mr, mi);
+        worst = Math.max(worst, err);
+        errs.push(`${f} Hz ${(err * 100).toFixed(2)} %`);
+        if (!(err < tol)) fail(`R ${R1}, ${R2} m, θ ${t1.toFixed(3)}, ${t2.toFixed(3)} rad, ${f} Hz: path sum ${re.toExponential(3)} ${im.toExponential(3)}i, mode sum ${mr.toExponential(3)} ${mi.toExponential(3)}i (${(err * 100).toFixed(1)} % apart)`);
+      }
+      out.push(`R ${R1}, ${R2} m, Rψ ${(R1 * Math.min(t1, Math.PI - t1)).toFixed(2)}, ${(R2 * Math.min(t2, Math.PI - t2)).toFixed(2)} m: ${errs.join(', ')}`);
+    }
+    return `${out.join('; ')}: within ${(worst * 100).toFixed(2)} %`;
+  } },
+  { group: 'surfaces', name: 'exact references on H²: the Q series equals its integral; H²×R summed two ways agrees; H²×H² is the same with the two planes exchanged', run() {
+    // The references below are only as good as these three: each pair uses different special functions. / 기준 계산 자체의 점검
+    const out = [];
+    let worst = 0;
+    for (const [mr, mi, eta] of [[0.35, -55, 0.4], [3, 20, 1.0], [12, 0, 0.2]]) {
+      const a = legendreQ(mr, mi, eta), b = legendreQIntegral(mr, mi, eta), e = Math.hypot(a[0] - b[0], a[1] - b[1]) / Math.hypot(...b);
+      worst = Math.max(worst, e);
+      if (!(e < 1e-8)) fail(`Q at μ = ${mr} + ${mi}i, η ${eta}: series ${a[0]}, ${a[1]}, integral ${b[0]}, ${b[1]}`);
+    }
+    out.push(`Q series vs integral ${worst.toExponential(1)}`);
+    const z = dampedK2(300, 40);
+    const a = H2REF.h2r(3, 2, 1.5, z), b = H2REF.h2rSpectral(3, 2, 1.5, z), e1 = Math.hypot(a[0] - b[0], a[1] - b[1]) / Math.hypot(...a);
+    if (!(e1 < 1e-6)) fail(`H²×R: ${a} one way, ${b} the other`);
+    const c = H2REF.h2h2(3, 2, 4, 1.5, z), d = H2REF.h2h2(4, 1.5, 3, 2, z), e2 = Math.hypot(c[0] - d[0], c[1] - d[1]) / Math.hypot(...c);
+    if (!(e2 < 1e-6)) fail(`H²×H²: ${c} one way, ${d} the other`);
+    return `${out}; H²×R two ways ${e1.toExponential(1)}; H²×H² exchanged ${e2.toExponential(1)}`;
+  } },
+  { group: 'surfaces', name: 'S²×H², E²×H², H²×H²: the path sum against the exact resolvent (H² Legendre Q, summed over the other plane\'s spectrum)', run() {
+    // As for S²×S²: both sides damped by e^{−γt}, pressure (L + R)/√2, the engine's n = 4 unit. Source at (0, d₁, d₂, 0).
+    // These measure how far the leading term of geometric acoustics is from the true field. / 기하 음향 첫 항과 참값의 거리
+    const gam = 40, norm = (2 * Math.pow(2 * Math.PI, 1.5)) / Math.sqrt((2 * Math.PI * 1000) / C);
+    const cases = [
+      ['S²×H²', 1, -1, 3, 3.0, 4, 1.5, [400, 1000], (z) => H2REF.s2h2(3, 1.0, 4, 1.5, z)],
+      ['S²×H²', 1, -1, 3, 3 * 2.4, 3, 3, [500, 1500], (z) => H2REF.s2h2(3, 2.4, 3, 3, z)],
+      ['S²×H²', 1, -1, 5, 5 * 0.3, 2.5, 1, [300, 800], (z) => H2REF.s2h2(5, 0.3, 2.5, 1, z)],
+      // on the sphere's focal surface and just off it (uniform form on every lap, engine/focus.js) / 구면의 초점면 위와 바로 옆
+      ['S²×H² focus', 1, -1, 3, 3 * Math.PI, 4, 1.5, [300, 1000], (z) => H2REF.s2h2(3, Math.PI, 4, 1.5, z)],
+      ['S²×H² focus', 1, -1, 3, 3 * (Math.PI - 0.03), 4, 1.5, [300, 1000], (z) => H2REF.s2h2(3, Math.PI - 0.03, 4, 1.5, z)],
+      ['E²×H²', 0, -1, 0, 2, 3, 1.5, [400, 1000], (z) => H2REF.e2h2(2, 3, 1.5, z)],
+      ['E²×H²', 0, -1, 0, 0.5, 2, 3, [500, 1500], (z) => H2REF.e2h2(0.5, 2, 3, z)],
+      ['E²×H²', 0, -1, 0, 4, 5, 1, [300, 800], (z) => H2REF.e2h2(4, 5, 1, z)],
+      ['H²×H²', -1, -1, 3, 2, 4, 1.5, [400, 1000], (z) => H2REF.h2h2(3, 2, 4, 1.5, z)],
+      ['H²×H²', -1, -1, 2, 3, 3, 3, [500, 1500], (z) => H2REF.h2h2(2, 3, 3, 3, z)],
+      ['H²×H²', -1, -1, 5, 1, 2.5, 2, [300, 800], (z) => H2REF.h2h2(5, 1, 2.5, 2, z)],
+    ];
+    const out = [], worst = {};
+    for (const [name, s1, s2, R1, d1, R2, d2, freqs, ref] of cases) {
+      const sc = makeScene((s) => { s.world.geometry = { type: 'surfaces', kappa: s1 === 0 ? 0 : s1 / (R1 * R1), kappa2: s2 / (R2 * R2) }; s.world.medium.lowCut = 0.5; s.render.irLength = 0.4; });
+      const ch = pressureOf(sc, [0, d1, d2, 0]); // near a focus the sub-paths come from every side / 초점 근처 부분 경로는 모든 쪽에서 옴
+      const errs = [];
+      for (const f of freqs) {
+        const [re, im] = dampedResponse(ch, f, gam), g = ref(dampedK2(f, gam)), mr = g[0] * norm, mi = g[1] * norm;
+        const err = Math.hypot(re - mr, im - mi) / Math.hypot(mr, mi);
+        worst[name] = Math.max(worst[name] || 0, err);
+        errs.push(`${f} Hz ${(err * 100).toFixed(2)} %`);
+        if (!(err < 0.03)) fail(`${name}, R ${R1 || '∞'}, ${R2} m, d ${d1}, ${d2} m, ${f} Hz: path sum ${re.toExponential(3)} ${im.toExponential(3)}i, exact ${mr.toExponential(3)} ${mi.toExponential(3)}i (${(err * 100).toFixed(1)} % apart)`);
+      }
+      out.push(`${name} R ${R1 || '∞'}, ${R2} m, d ${+d1.toFixed(3)}, ${d2} m: ${errs.join(', ')}`);
+    }
+    return `${out.join('; ')}: within ${Object.entries(worst).map(([k, v]) => `${k} ${(v * 100).toFixed(2)} %`).join(', ')}`;
+  } },
+  { group: 'surfaces', name: 'surface × surface: H²×H² has one arrival at √(ℓ₁² + ℓ₂²)/c with the stated level; paths followed back end at the source; exchange; moving source', run() {
+    const out = [];
+    {
+      // ℓ from the hyperbolic law of cosines; level L^(−3/2)·√(ℓ₁/(R₁ sinh(ℓ₁/R₁)))·√(ℓ₂/(R₂ sinh(ℓ₂/R₂))) at 1 kHz / 쌍곡 코사인 법칙으로 구한 ℓ
+      const R1 = 2, R2 = 3, lis = [1, 0, 0, 2, 0], src = [0, 1.5, 2.5, 0, 0];
+      const side = (R, p, q) => R * Math.acosh(Math.cosh(p / R) * Math.cosh(q / R)); // legs at a right angle / 직각을 낀 두 변
+      const e1 = side(R1, 1, 1.5), e2 = side(R2, 2, 2.5), L = Math.hypot(e1, e2);
+      const sc = makeScene((s) => { s.world.geometry = { type: 'surfaces', kappa: -1 / (R1 * R1), kappa2: -1 / (R2 * R2) }; s.world.nearField = false; s.listener.position = lis; s.render.irLength = 0.1; });
+      const ctx = prepare(sc), r = sourceIR(ctx, Float64Array.from(src));
+      if (ctx.provider.count !== 1) fail(`H²×H²: ${ctx.provider.count} paths`);
+      out.push(near(r.paths.delay[0] * C, L, 1e-9, 'H²×H² path length [m]'));
+      const level = Math.pow(L, -1.5) * Math.sqrt(e1 / (R1 * Math.sinh(e1 / R1))) * Math.sqrt(e2 / (R2 * Math.sinh(e2 / R2)));
+      out.push(near(r.paths.gain[0], level, 1e-6 * level, 'gain'));
+      const h = r.channels, mag = Math.hypot(respAt(h[0], 1000), respAt(h[1], 1000));
+      out.push(near(dB(mag / level), 0, 0.03, '|H(1 kHz)| / stated level [dB]'));
+    }
+    for (const [kappa, kappa2] of [[0.11, 0.07], [0.11, -0.07], [-0.2, -0.05], [0, 0.11]]) {
+      const world = { type: 'surfaces', kappa, kappa2 };
+      let n = 0, worst = 0;
+      for (const [lis, src] of [[[1.2, -0.7, 0.4, 0.3], [-1.5, 2.1, 3, -1.4]], [[0, 0, 0, 0], [2, 1, -1.5, 2.5]], [[-0.8, 1.1, 2, -2], [1.4, 0.3, 1, 3]]]) {
+        const sc = makeScene((s) => { s.world.geometry = world; s.listener.position = [...lis, 0]; s.render.irLength = 0.3; });
+        const ctx = prepare(sc), P = sourceIR(ctx, Float64Array.of(...src, 0)).paths;
+        let shortest = Infinity;
+        for (let i = 0; i < P.count; i++) {
+          const L = P.delay[i] * C;
+          shortest = Math.min(shortest, L);
+          if (L > 0.3 * C) continue;
+          // sub-paths near a focus (half-order level) come from around it, not along a geodesic / 초점 근처 부분 경로는 측지선이 아님
+          let sub = false, heard = false;
+          for (let k = 0; k < ctx.basis.K; k++) if (P.gain[i * ctx.basis.K + k] !== 0) { heard = true; if (k % ctx.basis.modes >= 2 * ctx.basis.terms) sub = true; }
+          if (sub || !heard) continue;
+          // the direction's w part is not stored: it is ±√(1 − x² − y² − z²) / 방향의 w 성분은 저장되지 않으므로 두 부호를 모두 시도
+          const d = [P.dir[i * 3], P.dir[i * 3 + 1], P.dir[i * 3 + 2]], dw = Math.sqrt(Math.max(0, 1 - d[0] * d[0] - d[1] * d[1] - d[2] * d[2]));
+          const miss = Math.min(...[dw, -dw].map((s) => distance(sc.world, expMap(sc.world, lis, [...d, s], L, [0, 0, 0, 0]), src)));
+          n++; worst = Math.max(worst, miss / L);
+          // single-precision directions; near dw = 0 the square root loses half the digits / 단정밀도 방향, dw가 0 근처면 자릿수 절반을 잃음
+          if (!(miss < 2e-3 * Math.max(1, L))) fail(`κ ${kappa}, ${kappa2}: path ${i} of length ${L.toFixed(2)} m ends ${miss.toExponential(2)} m from the source`);
+        }
+        near(shortest, distance(sc.world, lis, src), 1e-9, `κ ${kappa}, ${kappa2}: shortest path = distance`);
+      }
+      const mk = (lis) => makeScene((s) => { s.world.geometry = world; s.listener.position = [...lis, 0]; s.render.irLength = 0.03; });
+      const p = [1.2, -2, 0.6, 0.8], q = [-3, 1.5, 2.2, -1.1];
+      const energy = (ch) => { let e = 0; for (const c of ch) for (let i = 0; i < 3000; i++) e += (c[i] || 0) ** 2; return Math.sqrt(e); };
+      const a = irOf(mk(p), q), b = irOf(mk(q), p);
+      if (!(energy(a) > 1e-3 && Math.abs(energy(a) - energy(b)) < 1e-3 * energy(a)) || Math.abs(peakOf(sum2(a)).index - peakOf(sum2(b)).index) > 1) fail(`κ ${kappa}, ${kappa2}: energy ${energy(a)} one way, ${energy(b)} the other`);
+      const base = (motion) => { const sc = defaultScene(); sc.world.geometry = world; sc.world.shape.type = 'free'; sc.render.irLength = 0.15; return withSource(sc, q, { type: 'sweep', params: { duration: 0.1, f0: 100, f1: 6000 } }, { motion }); };
+      const x = renderScene(base({ type: 'fixed' }), new Map()).channels, y = renderScene(base({ type: 'line', to: [...q, 0], duration: 1, start: 0 }), new Map()).channels;
+      let err = 0, peak = 0;
+      for (let c = 0; c < 2; c++) for (let i = 0; i < Math.min(x[c].length, y[c].length); i++) { err = Math.max(err, Math.abs(x[c][i] - y[c][i])); peak = Math.max(peak, Math.abs(x[c][i])); }
+      if (!(peak > 1e-3 && err < 1e-2 * peak)) fail(`κ ${kappa}, ${kappa2}: moving and fixed differ by ${(err / peak).toExponential(2)}`);
+      out.push(`κ ${kappa}, ${kappa2}: ${n} paths end within ${worst.toExponential(1)} of their length, exchange ${(Math.abs(energy(a) - energy(b)) / energy(a)).toExponential(1)}, moving vs fixed ${(err / peak).toExponential(1)}`);
+    }
+    return out.join('; ');
+  } },
+
+  { group: 'surfaces', name: 'blend on the (κ₁, κ₂) plane: ends are the named geometries, the middle is the midpoint; the two planes share E⁴, S²×E², H²×E² and a blend never leaves one plane', run() {
+    const R = 4, k = 1 / (R * R), lis = [0.4, -0.3, 0.2, 0.5, 0], src = [1.6, 2.7, 0.9, -1.2];
+    const world = (type, blend, extra = {}) => makeScene((sc) => { sc.world.geometry = { type, radius: R, blend: { on: true, ...blend }, ...extra }; sc.render.irLength = 0.12; sc.listener.position = lis; });
+    const out = [];
+    const want = { euclid: [0, 0], s2r: [k, 0], h2r: [-k, 0], s2s2: [k, k], s2h2: [k, -k], h2h2: [-k, -k] };
+    for (const name of SURFACE_BLEND) {
+      const p = surfaceBlendPoint(name, R), g = world('surfaces', { from: name, to: name === 's2s2' ? 'h2h2' : 's2s2', t: 0 }).world.geometry;
+      if (Math.abs(p[0] - want[name][0]) > 1e-15 || Math.abs(p[1] - want[name][1]) > 1e-15 || g.kappa !== p[0] || g.kappa2 !== p[1]) fail(`${name}: (κ₁, κ₂) = ${p}, world ${g.kappa}, ${g.kappa2}`);
+    }
+    const mid = world('surfaces', { from: 's2s2', to: 's2h2', t: 0.25 }).world.geometry;
+    out.push(near(mid.kappa, k, 1e-15, 'S²×S² → S²×H² at 0.25: κ₁'), near(mid.kappa2, k / 2, 1e-15, 'κ₂'));
+    const ir = (sc) => sum2(irOf(sc, src));
+    const diff = (a, b) => { const p = peakOf(a); let e = 0; for (let i = 0; i < Math.min(a.length, b.length); i++) e = Math.max(e, Math.abs(a[i] - b[i])); return e / p.value; };
+    // S²×S² → H²×H² passes through flat space half way / 중간에서 평탄한 공간을 지남
+    const flat = ir(makeScene((sc) => { sc.world.dimension = 4; sc.render.irLength = 0.12; sc.listener.position = lis; }));
+    const e0 = diff(flat, ir(world('surfaces', { from: 's2s2', to: 'h2h2', t: 0.5 })));
+    if (!(e0 < 1e-6)) fail(`S²×S² → H²×H² at 0.5 differs from flat n = 4 by ${e0.toExponential(2)}`);
+    out.push(`S²×S² → H²×H² at 0.5 is flat E⁴ (${e0.toExponential(1)})`);
+    // the joint: S³×E → S²×E² ends where S²×E² → S²×S² begins / 이음매: 한 평면의 끝이 다른 평면의 시작
+    const e1 = diff(ir(world('fibered', { from: 'sphere', to: 's2r', t: 1 }, { flatAxes: 1 })), ir(world('surfaces', { from: 's2r', to: 's2s2', t: 0 })));
+    const e2 = diff(ir(world('fibered', { from: 'nil', to: 'h2r', t: 1 }, { flatAxes: 1 })), ir(world('surfaces', { from: 'h2r', to: 'h2h2', t: 0 })));
+    if (!(e1 < 1e-4 && e2 < 1e-4)) fail(`joint: S²×E² differs by ${e1.toExponential(2)}, H²×E² by ${e2.toExponential(2)} between the two planes`);
+    out.push(`at the joint both planes give the same sound: S²×E² ${e1.toExponential(1)}, H²×E² ${e2.toExponential(1)}`);
+    // nearby points of the plane sound alike / 가까운 점은 비슷하게 들림
+    const first = (t) => { const c = prepare(world('surfaces', { from: 's2h2', to: 'h2h2', t })); const P = c.provider.evaluate(Float64Array.of(...src, 0), allocPaths(c.provider.count, c.basis.K)); let d = Infinity; for (let i = 0; i < P.count; i++) d = Math.min(d, P.delay[i]); return d * C; };
+    for (const t of [0.2, 0.5, 0.8]) near(first(t + 1e-4), first(t), 1e-4, `shortest path at ${t} and next to it [m]`);
+    // which pairs share a plane / 어떤 짝이 한 평면에 있는가
+    const all = [...new Set([...BLEND_GEOMETRIES, ...SURFACE_BLEND])];
+    let none = 0;
+    for (const a of all) for (const b of all) {
+      const split = (['sphere', 'nil', 'sl2'].includes(a) && ['s2s2', 's2h2', 'h2h2'].includes(b)) || (['sphere', 'nil', 'sl2'].includes(b) && ['s2s2', 's2h2', 'h2h2'].includes(a));
+      const plane = blendPlane(a, b);
+      if ((plane === null) !== split) fail(`${a} – ${b}: plane ${plane}`);
+      if (plane === 'surfaces' && !(SURFACE_BLEND.includes(a) && SURFACE_BLEND.includes(b))) fail(`${a} – ${b} put on the (κ₁, κ₂) plane`);
+      if (!plane) none++;
+    }
+    out.push(`${all.length} named geometries, ${none / 2} pairs share no plane`);
+    // an end that is not on the world's plane falls back; an older blend is untouched / 평면 밖의 끝은 기본값으로
+    const bad = world('surfaces', { from: 'nil', to: 'sphere', t: 0.5 }).world.geometry, old = world('fibered', { from: 'sphere', to: 'nil', t: 0.5 }).world.geometry, mixed = world('fibered', { from: 's2s2', to: 'h2h2', t: 0.5 }).world.geometry;
+    if (bad.blend.from !== 'euclid' || bad.blend.to !== 's2s2' || old.blend.from !== 'sphere' || old.blend.to !== 'nil' || !old.blend.on || mixed.blend.from !== 'euclid' || mixed.blend.to !== 'nil') fail(`fallback: ${JSON.stringify([bad.blend, old.blend, mixed.blend])}`);
+    const [ok, ot] = blendPoint('sphere', R), [nk, nt] = blendPoint('nil', R);
+    near(old.kappa, (ok + nk) / 2, 1e-15, 'older (κ, τ) blend: κ'); near(old.tau, (ot + nt) / 2, 1e-15, 'τ');
+    return out.join('; ');
+  } },
+
+  { group: 'solvable', name: 'stretch family in three dimensions: flat at zero; H³ (a, a), H²×R (a, 0) against their closed forms; Sol (a, −a) against engine/sol.js; shear c against Nil with τ = c/2', run() {
+    const out = [];
+    const geo = (stretch, shear = [0, 0], flatAxes = 0) => ({ type: 'solvable', stretch, shear, flatAxes });
+    const paths = (g, lis, src) => solvGeodesics({ geometry: normalizeScene(makeScene((s) => { s.world.geometry = g; })).world.geometry }, lis, src);
+    const list = (sc, src) => { const c = prepare(sc), P = c.provider.evaluate(Float64Array.from([...src, 0, 0].slice(0, 5)), allocPaths(c.provider.count, c.basis.K)), r = []; for (let i = 0; i < c.provider.count; i++) if (Number.isFinite(P.delay[i])) { let g = 0; for (let k = 0; k < c.basis.K; k++) g += Math.abs(P.gain[i * c.basis.K + k]); if (g > 0) r.push([P.delay[i] * C, g]); } return r.sort((a, b) => a[0] - b[0]); };
+    const scene = (g, lis) => makeScene((s) => { s.world.geometry = g; s.world.nearField = false; s.listener.position = [...lis, 0, 0].slice(0, 5); s.render.irLength = 0.2; });
+    const lis = [0.4, -0.7, 0.3], src = [2.1, 1.4, -0.8];
+    // flat / 평탄
+    const f0 = list(scene(geo([0, 0, 0]), lis), src), f1 = list(scene({ type: 'euclid' }, lis), src);
+    near(f0[0][0], f1[0][0], 1e-9, 'zero rates: length [m]'); near(f0[0][1], f1[0][1], 1e-9 * f1[0][1], 'gain');
+    // H³: half-space model with height u = e^(−a·z)/a / 반공간 모형
+    for (const a of [0.2, 0.5]) {
+      const u1 = Math.exp(-a * lis[2]) / a, u2 = Math.exp(-a * src[2]) / a;
+      const d = Math.acosh(1 + ((src[0] - lis[0]) ** 2 + (src[1] - lis[1]) ** 2 + (u1 - u2) ** 2) / (2 * u1 * u2)) / a;
+      const p = paths(geo([a, a, 0]), lis, src);
+      if (p.length !== 1 || p[0].mu !== 0) fail(`H³ a ${a}: ${p.length} geodesics, μ ${p[0]?.mu}`);
+      out.push(near(p[0].L, d, 1e-7, `H³ a ${a}: length [m]`), near(p[0].J, (Math.sinh(a * d) / a) ** 2, 2e-4 * (Math.sinh(a * d) / a) ** 2, 'J'));
+      near(distance(scene(geo([a, a, 0]), lis).world, lis, src), d, 1e-7, 'distance()');
+    }
+    // H²×R: (x, z) hyperbolic, y straight / (x, z)는 쌍곡 평면, y는 곧은 축
+    {
+      const a = 0.4, u1 = Math.exp(-a * lis[2]) / a, u2 = Math.exp(-a * src[2]) / a;
+      const l = Math.acosh(1 + ((src[0] - lis[0]) ** 2 + (u1 - u2) ** 2) / (2 * u1 * u2)) / a, L = Math.hypot(l, src[1] - lis[1]);
+      const p = paths(geo([a, 0, 0]), lis, src), J = (L * Math.sinh(a * l) * L) / (a * l);
+      if (p.length !== 1) fail(`H²×R: ${p.length} geodesics`);
+      out.push(near(p[0].L, L, 1e-7, 'H²×R: length [m]'), near(p[0].J, J, 2e-4 * J, 'J'));
+    }
+    // Sol: the same coordinates as engine/sol.js / engine/sol.js와 같은 좌표
+    for (const s of [[2.1, 1.4, -0.8], [14, -11, 1], [40, 30, 0.3], [60, -70, -1]]) {
+      const R = 4, a = list(scene({ type: 'sol', radius: R }, lis), s), b = list(scene(geo([1 / R, -1 / R, 0]), lis), s);
+      if (a.length !== b.length) fail(`Sol, source ${s}: ${a.length} paths in engine/sol.js, ${b.length} here`);
+      let e = 0;
+      for (let i = 0; i < a.length; i++) e = Math.max(e, Math.abs(a[i][0] - b[i][0]) / a[i][0], Math.abs(a[i][1] - b[i][1]) / a[i][1]);
+      if (!(e < 1e-3)) fail(`Sol, source ${s}: paths differ by ${e.toExponential(2)}`);
+      out.push(`Sol source ${s}: ${a.length} paths agree within ${e.toExponential(1)}`);
+    }
+    // Nil: ds² = dz² + (dx − c·z·dy)² + dy² is Nil with τ = c/2, base (z, y), fibre x − c·z·y/2
+    for (const s of [[2.1, 1.4, -0.8], [12, 0.3, 0.2], [16, -1, 0.5], [20, 0.2, -0.4]]) {
+      const R = 2, c = 1 / R, map = (p) => [p[2], p[1], p[0] - (c * p[2] * p[1]) / 2];
+      const a = list(scene({ type: 'nil', radius: R }, map(lis)), map(s)), b = list(scene(geo([0, 0, 0], [c, 0]), lis), s);
+      const short = a.filter((p) => p[0] < 14 * R * 0.9);
+      if (short.length > b.length || !b.length) fail(`Nil, source ${s}: ${short.length} paths in engine/nil.js under ${(12.6 * R).toFixed(0)} m, ${b.length} here`);
+      let e = 0;
+      for (let i = 0; i < short.length; i++) e = Math.max(e, Math.abs(a[i][0] - b[i][0]) / a[i][0], Math.abs(a[i][1] - b[i][1]) / a[i][1]);
+      if (!(e < 1e-3)) fail(`Nil, source ${s}: paths differ by ${e.toExponential(2)}`);
+      out.push(`Nil source ${s}: ${short.length} paths agree within ${e.toExponential(1)}`);
+    }
+    return out.join('; ');
+  } },
+
+  { group: 'solvable', name: 'stretch family in four dimensions: H⁴ against (sinh(a·d)/a)³; H³×E, Sol×E, Nil×E against the same spaces built with a flat axis (engine/lift.js)', run() {
+    const out = [];
+    const geo = (stretch, shear = [0, 0]) => ({ type: 'solvable', stretch, shear, flatAxes: 1 });
+    const list = (sc, src) => { const c = prepare(sc), K = c.basis.K, P = c.provider.evaluate(Float64Array.from([...src, 0].slice(0, 5)), allocPaths(c.provider.count, K)), r = []; for (let i = 0; i < c.provider.count; i++) if (Number.isFinite(P.delay[i])) { const g = Array.from(P.gain.subarray(i * K, i * K + K)); if (g.some((v) => v !== 0)) r.push([P.delay[i] * C, ...g]); } return r.sort((a, b) => a[0] - b[0]); };
+    const scene = (g, lis) => makeScene((s) => { s.world.geometry = g; s.listener.position = [...lis, 0].slice(0, 5); s.render.irLength = 0.2; });
+    const agree = (label, a, b, limit) => {
+      const short = a.filter((p) => p[0] < limit);
+      if (!short.length || short.length > b.length) fail(`${label}: ${short.length} paths under ${limit} m in the reference, ${b.length} here`);
+      let e = 0;
+      for (let i = 0; i < short.length; i++) { let g = 0; for (let k = 1; k < a[i].length; k++) g += Math.abs(a[i][k]); e = Math.max(e, Math.abs(a[i][0] - b[i][0]) / a[i][0]); for (let k = 1; k < a[i].length; k++) e = Math.max(e, Math.abs(a[i][k] - b[i][k]) / g); }
+      if (!(e < 1e-3)) fail(`${label}: paths differ by ${e.toExponential(2)}`);
+      out.push(`${label}: ${short.length} paths (delay, every kernel gain) agree within ${e.toExponential(1)}`);
+    };
+    if (prepare(scene(geo([0.2, 0.2, 0.2]), [0, 0, 0, 0])).basis.n !== 4 || axisCount(scene(geo([0.2, 0.2, 0.2]), [0, 0, 0, 0]).world) !== 4) fail('four dimensions: basis or axis count is not 4');
+    // flat / 평탄
+    agree('zero rates against flat n = 4', list(makeScene((s) => { s.world.dimension = 4; s.listener.position = [0.4, -0.7, 0.3, 0.2, 0]; }), [2.1, 1.4, -0.8, 1.1]), list(scene(geo([0, 0, 0]), [0.4, -0.7, 0.3, 0.2]), [2.1, 1.4, -0.8, 1.1]), 100);
+    // H⁴: half-space model, height u = e^(−a·z)/a over (x, y, w)
+    for (const a of [0.2, 0.5]) {
+      const lis = [0.4, -0.7, 0.3, 0.2], src = [2.1, 1.4, -0.8, 1.1], u1 = Math.exp(-a * lis[2]) / a, u2 = Math.exp(-a * src[2]) / a;
+      const d = Math.acosh(1 + ((src[0] - lis[0]) ** 2 + (src[1] - lis[1]) ** 2 + (src[3] - lis[3]) ** 2 + (u1 - u2) ** 2) / (2 * u1 * u2)) / a;
+      const p = solvGeodesics(scene(geo([a, a, a]), lis).world, lis, src), J = (Math.sinh(a * d) / a) ** 3;
+      if (p.length !== 1 || p[0].mu !== 0) fail(`H⁴ a ${a}: ${p.length} geodesics`);
+      out.push(near(p[0].L, d, 1e-7, `H⁴ a ${a}: length [m]`), near(p[0].J, J, 3e-4 * J, 'J'));
+    }
+    // H³×E: the hyperbolic point reached from the origin by the same direction and length / 원점에서 같은 방향·길이로 닿는 점
+    {
+      const R = 3, dir = [0.48, -0.6, 0.64], L = 4.2, hyp = { geometry: { type: 'hyperbolic', radius: R } }, w = scene(geo([1 / R, 1 / R, 0]), [0, 0, 0, 0.3]).world;
+      const ph = expMap(hyp, [0, 0, 0], dir, L, [0, 0, 0]), ps = solvExp(w, [0, 0, 0, 0], [...dir, 0], L, [0, 0, 0, 0]);
+      agree('H³×E', list(scene({ type: 'hyperbolic', radius: R, flatAxes: 1 }, [0, 0, 0, 0.3]), [...ph, -1.4]), list(scene(geo([1 / R, 1 / R, 0]), [0, 0, 0, 0.3]), [ps[0], ps[1], ps[2], -1.4]), 100);
+    }
+    // Sol×E: same coordinates / 같은 좌표
+    for (const s of [[2.1, 1.4, -0.8, 1.1], [40, 30, 0.3, -6]]) agree(`Sol×E, source ${s}`, list(scene({ type: 'sol', radius: 4, flatAxes: 1 }, [0.4, -0.7, 0.3, 0.2]), s), list(scene(geo([0.25, -0.25, 0]), [0.4, -0.7, 0.3, 0.2]), s), 50);
+    // Nil×E: base (z, y), fibre x − c·z·y/2, τ = c/2
+    for (const s of [[2.1, 1.4, -0.8, 1.1], [16, -1, 0.5, 3]]) {
+      const R = 2, c = 1 / R, map = (p) => [p[2], p[1], p[0] - (c * p[2] * p[1]) / 2, p[3]];
+      agree(`Nil×E, source ${s}`, list(scene({ type: 'nil', radius: R, flatAxes: 1 }, map([0.4, -0.7, 0.3, 0.2])), map(s)), list(scene(geo([0, 0, 0], [c, 0]), [0.4, -0.7, 0.3, 0.2]), s), 25);
+    }
+    return out.join('; ');
+  } },
+
+  { group: 'solvable', name: 'Sol₀⁴, Sol⁴, Nil⁴ and points between: every path followed back ends on the source; the spreading is the same from either end; near sources are flat; moving = fixed; a constant envelope changes nothing', run() {
+    const out = [];
+    const cases = [
+      ['Sol₀⁴', [0.2, 0.2, -0.4], [0, 0], 1], ['Sol⁴', [0.3, 0.1, -0.4], [0, 0], 1], ['Nil⁴', [0, 0, 0], [0.25, 0.25], 1],
+      ['between H⁴ and Sol₀⁴', [0.2, 0.2, -0.1], [0, 0], 1], ['stretch and shear', [0.15, -0.05, 0.1], [0.2, -0.1], 1], ['between Sol and Nil (3-D)', [0.15, -0.15, 0], [0.2, 0], 0],
+    ];
+    for (const [label, stretch, shear, flatAxes] of cases) {
+      const world = makeScene((s) => { s.world.geometry = { type: 'solvable', stretch, shear, flatAxes }; }).world, n = 3 + flatAxes;
+      const lis = [0.4, -0.7, 0.3, 0.2].slice(0, n), pts = [[0.5, -0.65, 0.33, 0.24], [2.1, 1.4, -0.8, 1.1], [-9, 6, 3, -5]].map((p) => p.slice(0, n));
+      let count = 0, worst = 0, recip = 0;
+      for (const src of pts) {
+        const a = solvGeodesics(world, lis, src), b = solvGeodesics(world, src, lis);
+        if (!a.length) fail(`${label}: no geodesic to ${src}`);
+        for (const g of a) {
+          const dir = n === 4 ? [g.d[0], g.d[1], g.d[3], g.d[2]] : g.d, end = solvExp(world, lis, dir, g.L, new Array(n).fill(0));
+          const miss = Math.hypot(...end.map((v, i) => v - src[i]));
+          count++; worst = Math.max(worst, miss / g.L);
+          if (!(miss < 1e-6 * Math.max(1, g.L))) fail(`${label}: a path of ${g.L.toFixed(2)} m ends ${miss.toExponential(2)} m from the source`);
+        }
+        near(distance(world, lis, src), a[0].L, 1e-6 * a[0].L, `${label}: distance() = shortest path`);
+        // the shortest one both ways (the van Vleck determinant is symmetric) / 가장 짧은 경로를 양쪽에서
+        near(b[0].L, a[0].L, 1e-6 * a[0].L, `${label}: length from the other end`);
+        recip = Math.max(recip, Math.abs(Math.abs(b[0].J) - Math.abs(a[0].J)) / Math.abs(a[0].J));
+        if (!(recip < 2e-3)) fail(`${label}, source ${src}: J ${a[0].J} one way, ${b[0].J} the other`);
+      }
+      const nearJ = solvGeodesics(world, lis, pts[0])[0];
+      near(nearJ.J / nearJ.L ** (n - 1), 1, 2e-3, `${label}: J / L^(n−1) at ${nearJ.L.toFixed(3)} m`);
+      out.push(`${label}: ${count} paths end within ${worst.toExponential(1)} of their length, J from either end within ${recip.toExponential(1)}`);
+    }
+    const base = (extra, env) => { const sc = defaultScene(); sc.world.geometry = { type: 'solvable', stretch: [0.2, 0.2, -0.4], shear: [0, 0], flatAxes: 1 }; sc.world.shape.type = 'free'; sc.render.irLength = 0.15; sc.envelopes = env || []; return withSource(sc, [2.1, 1.4, -0.8, 1.1], { type: 'sweep', params: { duration: 0.1, f0: 100, f1: 6000 } }, extra); };
+    const diff = (x, y) => { let err = 0, peak = 0; for (let c = 0; c < 2; c++) for (let i = 0; i < Math.max(x[c].length, y[c].length); i++) { err = Math.max(err, Math.abs((x[c][i] || 0) - (y[c][i] || 0))); peak = Math.max(peak, Math.abs(x[c][i] || 0)); } if (!(peak > 1e-4)) fail(`silent render (peak ${peak})`); return err / peak; };
+    const fixed = renderScene(base({ motion: { type: 'fixed' } }), new Map()).channels;
+    const moving = diff(fixed, renderScene(base({ motion: { type: 'line', to: [2.1, 1.4, -0.8, 1.1, 0], duration: 1, start: 0 } }), new Map()).channels);
+    if (!(moving < 1e-2)) fail(`Sol₀⁴: moving and fixed differ by ${moving.toExponential(2)}`);
+    const envs = ['world.geometry.stretch.0', 'world.geometry.stretch.2', 'world.geometry.shear.1'].map((path, i) => ({ path, points: [[0, [0.2, -0.4, 0][i]], [0.3, [0.2, -0.4, 0][i]]] }));
+    const still = diff(fixed, renderScene(base({ motion: { type: 'fixed' } }, envs), new Map()).channels);
+    if (!(still < 1e-6)) fail(`constant envelopes on stretch and shear change the sound by ${still.toExponential(2)}`);
+    out.push(`Sol₀⁴ render: moving vs fixed ${moving.toExponential(1)}, constant envelopes on the rates ${still.toExponential(1)}`);
+    // scene file: defaults for older files, clamps, round trip / 장면 파일
+    const old = normalizeScene({ format: 'microphony.scene', version: 1, world: { geometry: { type: 'sol', radius: 3 } } }).world.geometry;
+    const kept = normalizeScene(JSON.parse(serializeScene(makeScene((s) => { s.world.geometry = { type: 'solvable', stretch: [0.3, 5, -9], shear: [-0.2, 3], flatAxes: 1 }; })))).world.geometry;
+    if (old.type !== 'sol' || old.stretch.join() !== '0.1,-0.1,0' || old.shear.join() !== '0,0' || kept.type !== 'solvable' || kept.stretch.join() !== '0.3,1,-1' || kept.shear.join() !== '-0.2,1') fail(`scene file: ${JSON.stringify([old, kept])}`);
+    return out.join('; ');
   } },
 
   // ───────────────────────────── generator lists
@@ -1444,6 +2368,37 @@ export const CHECKS = [
     if (Math.max(...times) > 1500) fail(`slowest preview ${Math.max(...times).toFixed(0)} ms`);
     return `room ${times[0].toFixed(0)} ms, n=2.3 ${times[1].toFixed(0)} ms, torus ${times[2].toFixed(0)} ms, wall listener ${times[3].toFixed(0)} ms, binaural ${times[4].toFixed(0)} ms`;
   } },
+  { group: 'keys', name: 'arrow keys: floor directions of a view, distance independent of the step rate, automatic rate', run() {
+    // right is level and matches the camera; forward is the level part of the line of sight (the screen's up in the top view)
+    let worst = 0;
+    for (const [az, el] of [[0, 90], [0, 0], [90, 0], [-30, 30], [140, 65], [200, 10]]) {
+      const cam = { ...makeCamera(), azimuth: az, elevation: el }, fr = cameraFrame(cam), ax = floorAxes(cam);
+      const lvl = el > 89 ? fr.u : fr.f, n = Math.hypot(lvl[0], lvl[1]);
+      worst = Math.max(worst, Math.hypot(ax.right[0] - fr.r[0], ax.right[1] - fr.r[1]), Math.hypot(ax.forward[0] - lvl[0] / n, ax.forward[1] - lvl[1] / n), Math.abs(ax.right[0] * ax.forward[0] + ax.right[1] * ax.forward[1]));
+    }
+    if (worst > 1e-12) fail(`floor axes off by ${worst}`);
+    const top = floorAxes({ ...makeCamera(), ...VIEWS.top });
+    near(top.right[0], 1, 1e-12, 'top view: right = +x'); near(top.forward[1], 1, 1e-12, 'top view: forward = +y');
+    // held keys → direction
+    const d1 = keyDirection([['ArrowRight', false], ['ArrowUp', false]]);
+    near(Math.hypot(d1[0], d1[1]), 1, 1e-12, 'diagonal has unit length');
+    const d2 = keyDirection([['ArrowUp', true], ['ArrowLeft', false]]);
+    if (d2[0] !== -1 || d2[1] !== 0 || d2[2] !== 1) fail(`⌘ + ↑ with ←: ${d2}`);
+    if (keyDirection([['PageDown', false]])[2] !== -1 || keyDirection([['ArrowLeft', false], ['ArrowRight', false]])[0] !== 0) fail('Page Down / opposite keys');
+    // 2 s at 1.5 m/s in 60 frames a second: 3 m whatever the step rate, and the number of steps follows the rate
+    const counts = [];
+    for (const rate of [60, 20, 5]) {
+      const st = makeStepper();
+      let sum = 0, steps = 0;
+      for (let i = 0; i < 120; i++) { const d = st.advance(1 / 60, [1, 0, 0], 1.5, 1 / rate); if (d) { sum += d[0]; steps++; } }
+      const rest = st.flush(); if (rest) sum += rest[0];
+      near(sum, 3, 1e-9, `distance at ${rate} steps/s`);
+      if (Math.abs(steps - 2 * rate) > 2) fail(`${steps} steps in 2 s at ${rate}/s`);
+      counts.push(steps);
+    }
+    if (autoRate(0) !== 30 || autoRate(5) !== RATE_MAX || autoRate(40) !== 25 || autoRate(1000) !== RATE_MIN) fail(`autoRate ${[0, 5, 40, 1000].map(autoRate)}`);
+    return `floor axes within ${worst.toExponential(1)} for 6 views; 3 m in 2 s at 60 / 20 / 5 steps/s (${counts.join(' / ')} steps); automatic: 5 ms → ${autoRate(5)}, 40 ms → ${autoRate(40)}, 1 s → ${autoRate(1000)} steps/s`;
+  } },
   { group: 'history', name: 'undo / redo keep the order of finished changes', run() {
     const h = createHistory({ limit: 3 });
     const e = (k) => ({ key: k, files: [k] });
@@ -1465,6 +2420,45 @@ export const CHECKS = [
     if (h.canRedo() || h.current().key !== 'G' || h.undo().key !== 'f') fail('rebase must replace without a step');
     return `undo / redo order, unchanged key ignored, redo cleared by a new change, limit 3 keeps ${kept}, rebase adds no step`;
   } },
+  { group: 'signals', name: 'additive synth: a sine is a sine, square and saw have their 1/n partials, nothing above 0.45 × rate', run() {
+    // amplitude of harmonic h of a tone at f over whole periods of the sustained part / 지속 구간의 h차 배음 진폭
+    const partial = (x, f, h, from, len) => { let re = 0, im = 0; for (let i = from; i < from + len; i++) { const a = (2 * Math.PI * f * h * i) / SR; re += x[i] * Math.cos(a); im += x[i] * Math.sin(a); } return (2 * Math.hypot(re, im)) / len; };
+    const flat = { note: 1, attack: 0, decay: 0, sustain: 1, release: 0 };
+    const sine = makeBuiltin('synth', { ...flat, frequency: 1000, timbre: { sine: 1 } }, SR);
+    let err = 0;
+    for (let i = 4800; i < 43200; i++) err = Math.max(err, Math.abs(sine[i] - 0.5 * Math.sin((2 * Math.PI * 1000 * i) / SR)));
+    if (err > 1e-5) fail(`sine differs by ${err}`);
+    const ratios = {};
+    for (const w of ['sqr', 'saw']) {
+      const x = makeBuiltin('synth', { ...flat, frequency: 200, timbre: { sine: 0, [w]: 1 } }, SR);
+      const a = [1, 2, 3].map((h) => partial(x, 200, h, 4800, 24000));
+      ratios[w] = [a[1] / a[0], a[2] / a[0]];
+    }
+    if (Math.abs(ratios.sqr[0]) > 1e-4 || Math.abs(ratios.sqr[1] - 1 / 3) > 1e-3) fail(`square partials 2:1 ${ratios.sqr[0]}, 3:1 ${ratios.sqr[1]}`);
+    if (Math.abs(ratios.saw[0] - 1 / 2) > 1e-3 || Math.abs(ratios.saw[1] - 1 / 3) > 1e-3) fail(`saw partials 2:1 ${ratios.saw[0]}, 3:1 ${ratios.saw[1]}`);
+    const high = makeBuiltin('synth', { ...flat, frequency: 5000, timbre: { sine: 0, saw: 1 } }, SR); // partials 1–4 only / 4차까지만
+    const a4 = partial(high, 5000, 4, 4800, 24000), alias = partial(high, 23000, 1, 4800, 24000); // 5th partial would fold to 23 kHz / 5차는 23 kHz로 접힘
+    if (!(a4 > 0.05) || alias > 1e-4) fail(`5 kHz saw: 4th ${a4}, at 23 kHz ${alias}`);
+    return `sine error ${err.toExponential(1)}; square 3:1 = ${ratios.sqr[1].toFixed(4)}, saw 2:1 = ${ratios.saw[0].toFixed(4)}; 5 kHz saw has nothing at 23 kHz (${alias.toExponential(1)})`;
+  } },
+  { group: 'signals', name: 'additive synth: ADSR values, a loop repeats the note, lengths in the scene', run() {
+    const p = normalizeSynthParams({ note: 1, attack: 0.1, decay: 0.1, sustain: 0.5, release: 0.2 });
+    const env = synthEnvelope(p, SR, SR);
+    const want = [[0.05, 0.5], [0.15, 0.75], [0.5, 0.5], [0.9, 0.25]];
+    for (const [tm, v] of want) if (Math.abs(env(Math.round(tm * SR)) - v) > 1e-3) fail(`envelope at ${tm} s: ${env(Math.round(tm * SR))}, want ${v}`);
+    const sq = normalizeSynthParams({ note: 1, attack: 1, decay: 1, release: 1 });
+    if (Math.abs(sq.attack + sq.decay + sq.release - 1) > 1e-9) fail('attack + decay + release must be squeezed into the note');
+    const x = makeBuiltin('synth', { note: 1, loop: true, total: 2.5, frequency: 220 }, SR);
+    if (x.length !== 2.5 * SR) fail(`loop length ${x.length}`);
+    for (let i = 0; i < SR; i += 97) if (x[i] !== x[i + SR]) fail(`loop repeat differs at ${i}`);
+    if (Math.abs(x[x.length - 1]) > 1e-3) fail('a loop cut mid-note must fade out');
+    const sc = defaultScene();
+    sc.signals.push(makeSignal({ kind: 'builtin', builtin: { type: 'synth', params: { loop: true, total: 3 } } }));
+    sc.signals.push(makeSignal({ kind: 'builtin', builtin: { type: 'synth' } }));
+    const n = normalizeScene(sc);
+    if (n.signals[0].duration !== 3 || n.signals[1].duration !== 1 || n.signals[1].builtin.params.frequency !== 220) fail('scene lengths / defaults');
+    return 'A, D, S, R at 0.05 / 0.15 / 0.5 / 0.9 s = 0.5, 0.75, 0.5, 0.25; loop of 2.5 notes repeats exactly and fades at the cut; scene durations 3 s (loop) and 1 s';
+  } },
   { group: 'history', name: 'a normalised scene survives JSON unchanged (undo, autosave and the unsaved mark compare JSON)', run() {
     const s = withSource(defaultScene(), [2, 3.5, 1.5], { type: 'impulse' });
     s.world.shape.type = 'walls'; s.world.shape.walls = [{ points: [[0, 0, 0], [1, 0, 0], [1, 1, 0]], absorption: 0.2, soft: true }];
@@ -1475,5 +2469,402 @@ export const CHECKS = [
     const b = JSON.stringify(normalizeScene(JSON.parse(a)));
     if (a !== b) { let i = 0; while (a[i] === b[i]) i++; fail(`differs at ${i}: …${a.slice(i - 40, i + 40)}… vs …${b.slice(i - 40, i + 40)}…`); }
     return `${a.length} characters, identical after a second normalisation`;
+  } },
+  // envelopes (core/envelope.js, engine/render.js)
+  { group: 'envelope', name: 'envelope values, scene-file clamps, and finding the scene number a control reads', run() {
+    const pts = [[1, 10], [3, 30]];
+    const v = [0, 2, 5].map((tt) => envelopeValue(pts, tt));
+    if (v[0] !== 10 || v[1] !== 20 || v[2] !== 30) fail(`values ${v}`);
+    const s = withSource(defaultScene(), [2, 3, 1.5], { type: 'impulse' });
+    s.envelopes = [
+      { path: 'world.shape.wallAbsorption', points: [[2, 5], [0, 0.1], ['x', 1]] },
+      { path: 'signals.@s1.start', points: [[0, 1]] },
+      { path: 'world.nothing', points: [[0, 1]] },
+      { path: 'sources.@a.gainDb', on: false, points: [[0, -6]] },
+      { path: 'world.shape.wallAbsorption', points: [[0, 0.7]] },
+    ];
+    const n = normalizeScene(JSON.parse(JSON.stringify(s)));
+    if (n.envelopes.length !== 2 || n.envelopes[0].points.length !== 2 || n.envelopes[0].points[0][0] !== 0 || n.envelopes[1].on !== false) fail(`kept ${JSON.stringify(n.envelopes)}`);
+    if (JSON.stringify(normalizeScene(JSON.parse(JSON.stringify(n)))) !== JSON.stringify(n)) fail('not stable through JSON');
+    if (sceneAt(n, 3, normalizeScene).world.shape.wallAbsorption !== 1) fail('a curve above 1 must be clamped like the field');
+    if (normalizeScene(defaultScene()).envelopes.length !== 0) fail('default must have none');
+    const st = { scene: n };
+    const find = (get) => detectPath(() => st.scene, (x) => { st.scene = x; }, get);
+    const got = [
+      find(() => st.scene.world.shape.wallAbsorption),
+      find(() => st.scene.sources.find((x) => x.id === 'a').position[1]),
+      find(() => st.scene.listener.position.slice(3)[0]), // reads w and v, both 0: only w is the answer / w와 v 둘 다 0
+      find(() => 20 * Math.log10(st.scene.world.shape.wallAbsorption)),
+      find(() => st.scene.signals[0].start),
+    ];
+    const want = ['world.shape.wallAbsorption', 'sources.@a.position.1', 'listener.position.3', null, null];
+    if (JSON.stringify(got) !== JSON.stringify(want)) fail(`found ${JSON.stringify(got)}`);
+    if (JSON.stringify(st.scene) !== JSON.stringify(n)) fail('finding a path changed the scene');
+    return 'straight lines, ends held; unknown / signal / duplicate paths dropped, points sorted, off kept, clamp applied; paths found for 3 controls, none for a derived value or a signal';
+  } },
+  { group: 'envelope', name: 'a gain curve is the signal multiplied by it; a curve on x is the same as a line motion', run() {
+    const n = SR / 2;
+    const x = new Float32Array(n);
+    let seed = 1;
+    for (let i = 0; i < n; i++) { seed = (seed * 16807) % 2147483647; x[i] = seed / 2147483647 - 0.5; }
+    const g = (i) => Math.pow(10, (-20 * (i / SR)) / 0.5 / 20);
+    const pre = x.map((v, i) => v * g(i));
+    const base = (sig, env, motion) => {
+      const sc = makeScene();
+      sc.signals = [makeSignal({ id: 'f', kind: 'file', file: { name: 'f' }, channels: 1, duration: 0.5 })];
+      sc.sources = [makeSource({ id: 'a', signal: 'f', position: [2, 3, 0, 0, 0], ...(motion ? { motion } : {}) })];
+      sc.envelopes = env;
+      return [normalizeScene(sc), new Map([['f', { channels: [sig] }]])];
+    };
+    const diff = (a, b) => { let d = 0, p = 0; for (let ch = 0; ch < 2; ch++) for (let i = 0; i < Math.min(a[ch].length, b[ch].length); i++) { d = Math.max(d, Math.abs(a[ch][i] - b[ch][i])); p = Math.max(p, Math.abs(b[ch][i])); } return d / p; };
+    const A = renderScene(...base(x, [{ path: 'sources.@a.gainDb', points: [[0, 0], [0.5, -20]] }])).channels;
+    const B = renderScene(...base(pre, [])).channels;
+    const dGain = diff(A, B);
+    if (!(dGain < 1e-6)) fail(`gain curve vs multiplied signal: ${dGain}`);
+    const M = renderScene(...base(x, [{ path: 'sources.@a.position.0', points: [[0, 2], [0.5, 12]] }])).channels;
+    const L = renderScene(...base(x, [], { type: 'line', to: [12, 3, 0], duration: 0.5, start: 0 })).channels;
+    const dPos = diff(M, L);
+    if (!(dPos < 1e-6)) fail(`x curve vs line motion: ${dPos}`);
+    return `largest difference / peak: gain ${dGain.toExponential(1)}, position ${dPos.toExponential(1)}`;
+  } },
+  { group: 'envelope', name: 'world at emission time: blocks add up to the plain render; each sound hears the walls of its time; chunks add up', run() {
+    const sig = new Float32Array(Math.round(1.6 * SR));
+    sig[Math.round(0.1 * SR)] = 1; sig[Math.round(1.5 * SR)] = 1;
+    const only = (k) => { const y = new Float32Array(sig.length); y[Math.round(k * SR)] = 1; return y; };
+    const room = (env, alpha = 0.3) => {
+      const sc = defaultScene();
+      sc.world.shape.maxOrder = 3; sc.world.shape.wallAbsorption = alpha; sc.render.irLength = 0.4;
+      sc.signals = [makeSignal({ id: 'f', kind: 'file', file: { name: 'f' }, channels: 1, duration: 1.6 })];
+      sc.sources = [makeSource({ id: 'a', signal: 'f', position: [2, 3.5, 1.5, 0, 0] })];
+      sc.envelopes = env;
+      return normalizeScene(sc);
+    };
+    const R = (sc, y, o) => renderScene(sc, new Map([['f', { channels: [y] }]]), o).channels;
+    const diff = (a, b) => { let d = 0, p = 0; for (let ch = 0; ch < 2; ch++) for (let i = 0; i < Math.max(a[ch].length, b[ch].length); i++) { d = Math.max(d, Math.abs((a[ch][i] || 0) - (b[ch][i] || 0))); p = Math.max(p, Math.abs(b[ch][i] || 0)); } return d / p; };
+    // a curve on a number that does not change the sound (the reference frequency at n = 3): every block differs, the sum does not / 소리에 영향 없는 수의 곡선
+    const still = diff(R(room([{ path: 'world.reference.frequency', points: [[0, 1000], [1.6, 4000]] }]), sig), R(room([]), sig));
+    if (!(still < 1e-6)) fail(`blocks do not add up to the plain render: ${still}`);
+    const env = [{ path: 'world.shape.wallAbsorption', points: [[0, 0.1], [0.8, 0.1], [0.9, 0.9]] }];
+    const both = R(room(env), sig);
+    const parts = [R(room([], 0.1), only(0.1)), R(room([], 0.9), only(1.5))];
+    const sum = [0, 1].map((ch) => { const o = new Float32Array(Math.max(parts[0][ch].length, parts[1][ch].length)); for (const p of parts) for (let i = 0; i < p[ch].length; i++) o[i] += p[ch][i]; return o; });
+    const walls = diff(both, sum);
+    if (!(walls < 1e-6)) fail(`impulses at 0.1 s and 1.5 s vs rooms with α = 0.1 and 0.9: ${walls}`);
+    const cut = 0.77;
+    const a = R(room(env), sig, { window: [0, cut], fade: false }), b = R(room(env), sig, { window: [cut, 1.6], fade: false });
+    const off = Math.round(cut * SR);
+    const joined = [0, 1].map((ch) => { const o = new Float32Array(Math.max(a[ch].length, off + b[ch].length)); o.set(a[ch]); for (let i = 0; i < b[ch].length; i++) o[off + i] += b[ch][i]; return o; });
+    const chunks = diff(joined, both);
+    if (!(chunks < 1e-6)) fail(`two chunks vs whole: ${chunks}`);
+    return `differences / peak: reference curve ${still.toExponential(1)}, walls of the emission time ${walls.toExponential(1)}, chunks ${chunks.toExponential(1)}`;
+  } },
+  // switch tracks (core/envelope.js, engine/render.js): choices of the world that change over emission time / 전환 트랙
+  { group: 'envelope', name: 'switch tracks: a staircase; values outside the list dropped; stable through the file; older files unchanged; the world key sees switches and numbers', run() {
+    const st = [[1, 'a'], [3, 'b'], [3, 'c']];
+    const v = [0, 1, 2, 3, 5].map((tt) => stepValue(st, tt));
+    if (v.join() !== 'a,a,a,c,c') fail(`staircase ${v}`);
+    const s = withSource(defaultScene(), [2, 3, 1.5], { type: 'impulse' });
+    s.envelopes = [
+      { path: 'world.geometry.type', points: [[2, 'sphere'], [0, 'euclid'], [1, 'bogus'], [4, 'nil']] },
+      { path: 'world.geometry.flatAxes', points: [[0, '1'], [1, 0], [2, 7]] },
+      { path: 'listener.type', on: false, points: [[0, 'wall']] },
+      { path: 'world.shape.axes.1', points: [[0, 'xx']] }, // nothing left: dropped / 남는 점이 없음
+      { path: 'world.geometry.radius', points: [[0, 10], [4, 20]] },
+    ];
+    const n = normalizeScene(JSON.parse(JSON.stringify(s)));
+    const [g, f, l, r] = n.envelopes;
+    if (n.envelopes.length !== 4 || !g.step || g.points.map((p) => p[1]).join() !== 'euclid,sphere,nil' || f.points.map((p) => p[1]).join() !== '1,0' || typeof f.points[0][1] !== 'number' || l.on !== false || r.step) fail(`kept ${JSON.stringify(n.envelopes)}`);
+    if (JSON.stringify(normalizeScene(JSON.parse(serializeScene(n)))) !== JSON.stringify(n)) fail('a scene with switch tracks does not survive save / load');
+    const at = (tt) => sceneAt(n, tt, normalizeScene);
+    if (at(0.5).world.geometry.type !== 'euclid' || at(3).world.geometry.type !== 'sphere' || at(4.5).world.geometry.type !== 'nil') fail('geometry read at the wrong time');
+    if (at(0.5).world.geometry.flatAxes !== 1 || at(1.5).world.geometry.flatAxes !== 0) fail('flat axis read at the wrong time');
+    if (at(3).world.geometry.radius !== 17.5) fail('the radius envelope must still run under a switch track');
+    const list = worldEnvelopes(n);
+    const k = [2.5, 2.9, 3.1].map((tt) => worldKey(list, tt));
+    if (k[0] === k[1] || k[1] === k[2]) fail(`world keys ${k}`);
+    // an older file (numeric envelopes only) reads as it did: no step field, the same numbers / 예전 파일은 그대로
+    const old = withSource(defaultScene(), [2, 3, 1.5], { type: 'impulse' });
+    old.envelopes = [{ path: 'world.shape.wallAbsorption', points: [[0, 0.2], [1, 0.4]] }];
+    const o = normalizeScene(JSON.parse(JSON.stringify(old)));
+    if (JSON.stringify(o.envelopes) !== JSON.stringify([{ path: 'world.shape.wallAbsorption', on: true, points: [[0, 0.2], [1, 0.4]] }])) fail(`older envelopes now read as ${JSON.stringify(o.envelopes)}`);
+    if (normalizeScene(defaultScene()).envelopes.length !== 0) fail('default must have none');
+    return 'staircase holds each value until the next point; bad values and empty tracks dropped, 0 / 1 kept as numbers; round trip stable; numbers and switches both in the world key; an older file unchanged';
+  } },
+  { group: 'envelope', name: 'switch tracks: a track that never changes changes nothing; one switch is the crossfade of the two worlds; a refused world names its time', run() {
+    const len = 1.6;
+    const sig = new Float32Array(Math.round(len * SR));
+    let seed = 7;
+    for (let i = 0; i < sig.length; i++) { seed = (seed * 16807) % 2147483647; sig[i] = (seed / 2147483647 - 0.5) * (i % 4800 < 400 ? 1 : 0.05); }
+    const scene = (mod, env) => {
+      const sc = defaultScene();
+      sc.world.shape.maxOrder = 2; sc.render.irLength = 0.3;
+      sc.signals = [makeSignal({ id: 'f', kind: 'file', file: { name: 'f' }, channels: 1, duration: len })];
+      sc.sources = [makeSource({ id: 'a', signal: 'f', position: [2, 3.5, 1.5, 0, 0] })];
+      if (mod) mod(sc);
+      sc.envelopes = env || [];
+      return normalizeScene(sc);
+    };
+    const R = (sc, y) => renderScene(sc, new Map([['f', { channels: [y] }]]));
+    const diff = (a, b) => { let d = 0, p = 0; for (let ch = 0; ch < 2; ch++) for (let i = 0; i < Math.max(a[ch].length, b[ch].length); i++) { d = Math.max(d, Math.abs((a[ch][i] || 0) - (b[ch][i] || 0))); p = Math.max(p, Math.abs(b[ch][i] || 0)); } return d / p; };
+    const plain = R(scene(), sig).channels;
+    const same1 = diff(R(scene(null, [{ path: 'world.geometry.type', points: [[0, 'euclid']] }]), sig).channels, plain);
+    const same2 = diff(R(scene(null, [{ path: 'world.shape.type', points: [[0, 'room'], [0.7, 'room']] }, { path: 'world.geometry.flatAxes', points: [[0, 0], [1, 0]] }]), sig).channels, plain);
+    if (!(same1 < 1e-6) || !(same2 < 1e-6)) fail(`constant switch tracks change the sound: ${same1}, ${same2}`);
+    // flat room until 0.8 s, then the 3-sphere: = room render of the signal × the first run's weight + S³ render × the second's / 방 → S³ 전환 = 두 세계의 교차 페이드
+    const H = ENVELOPE_HOP, T = 0.8, jT = Math.round(T / H), jEnd = Math.ceil(len / H);
+    const both = R(scene(null, [{ path: 'world.geometry.type', points: [[0, 'euclid'], [T, 'sphere']] }]), sig);
+    const wA = runWeight(0, jT - 1, H), wB = runWeight(jT, jEnd, H);
+    const a = R(scene(), sig.map((x, i) => x * wA(i / SR))).channels;
+    const b = R(scene((sc) => { sc.world.geometry.type = 'sphere'; }), sig.map((x, i) => x * wB(i / SR))).channels;
+    const sum = [0, 1].map((ch) => { const o = new Float32Array(Math.max(a[ch].length, b[ch].length)); for (const p of [a, b]) for (let i = 0; i < p[ch].length; i++) o[i] += p[ch][i]; return o; });
+    const cross = diff(both.channels, sum);
+    if (!(cross < 1e-6)) fail(`room → S³ vs the crossfade of the two renders: ${cross}`);
+    if (both.stats.runs !== 2) fail(`expected 2 runs, got ${both.stats.runs}`);
+    // a wall listener in a world that opens: the error says when / 벽 청자 + 열린 세계: 오류가 시각을 말함
+    let msg = '';
+    try { R(scene(null, [{ path: 'world.shape.type', points: [[0, 'room'], [0.5, 'free']] }, { path: 'listener.type', points: [[0, 'wall']] }]), sig); } catch (err) { msg = String(err.message); }
+    if (!/t = 0\.50 s/.test(msg)) fail(`wall listener in open space: "${msg}"`);
+    // free space → room with the source outside the room: rendered as it is, with a note / 방 밖의 음원: 그대로 렌더하고 알림
+    const out = R(scene((sc) => { sc.world.shape.type = 'free'; sc.sources[0].position[0] = 9; }, [{ path: 'world.shape.type', points: [[0, 'free'], [0.6, 'room']] }]), sig);
+    const note = out.stats.notes.find((x) => x.key === 'note.outside');
+    if (!note || Math.abs(note.value - 0.6) > 1e-9) fail(`outside note ${JSON.stringify(out.stats.notes)}`);
+    return `differences / peak: constant tracks ${same1.toExponential(1)}, ${same2.toExponential(1)}; room → S³ at 0.8 s vs crossfade ${cross.toExponential(1)}; error "${msg.slice(-12)}"; outside note at ${note.value} s`;
+  } },
+  // passthrough (engine/render.js) and pairs of sources (core/scene.js linkPairs) / 통과와 음원 쌍
+  // reference: in flat space a room's direct sound is exactly the free-space render of the same source / 기준: 방의 직접음 = 같은 음원의 자유 공간 렌더
+  { group: 'passthrough', name: 'passthrough: 0 changes nothing; a stereo pair at 1 in open space gives the file back; in a room 1 leaves the world minus its direct sound, 0.5 half of it', run() {
+    const len = 0.5, n = Math.round(len * SR);
+    let seed = 11;
+    const noise = () => Float32Array.from({ length: n }, (_, i) => { seed = (seed * 16807) % 2147483647; return (seed / 2147483647 - 0.5) * (i % 4800 < 600 ? 1 : 0.1); });
+    const L = noise(), Rc = noise();
+    const sigs = (l, r) => new Map([['f', { channels: r ? [l, r] : [l] }]]);
+    const scene = ({ shape = 'room', pass = 0, env = [], pair = false, pos = [2, 3.5, 1.5, 0, 0], yaw = 0, ch = 0, mod } = {}) => {
+      const sc = defaultScene();
+      sc.world.shape.type = shape; sc.world.shape.maxOrder = 2; sc.render.irLength = 0.3; sc.listener.yaw = yaw;
+      sc.signals = [makeSignal({ id: 'f', kind: 'file', file: { name: 'f' }, channels: pair ? 2 : 1, duration: len })];
+      sc.sources = [makeSource({ id: 'a', signal: 'f', channel: pair ? 0 : ch, position: [...pos], passthrough: pass })];
+      if (pair) sc.sources.push(makeSource({ id: 'b', signal: 'f', channel: 1, position: [pos[0] + 0.3, pos[1], pos[2], 0, 0], passthrough: 0, pair: { of: 'a', offset: [0.3, 0, 0, 0, 0] } }));
+      if (mod) mod(sc);
+      sc.envelopes = env;
+      return normalizeScene(sc);
+    };
+    const R = (sc, l, r) => renderScene(sc, sigs(l, r)).channels;
+    const add = (...xs) => [0, 1].map((c) => { const o = new Float32Array(Math.max(...xs.map(([k, a]) => a[c].length))); for (const [k, a] of xs) for (let i = 0; i < a[c].length; i++) o[i] += k * a[c][i]; return o; });
+    const diff = (a, b) => { let d = 0, p = 0; for (let c = 0; c < 2; c++) for (let i = 0; i < Math.max(a[c].length, b[c].length); i++) { d = Math.max(d, Math.abs((a[c][i] || 0) - (b[c][i] || 0))); p = Math.max(p, Math.abs(b[c][i] || 0)); } return d / p; };
+    const plain = R(scene(), L);
+    const zero = Math.max(diff(R(scene({ pass: 0 }), L), plain), diff(R(scene({ env: [{ path: 'sources.@a.passthrough', points: [[0, 0], [len, 0]] }] }), L), plain));
+    if (!(zero < 1e-9)) fail(`passthrough 0 changes the sound: ${zero}`);
+    // stereo pair on the listener in open flat space, p = 1, the head turned: the file itself / 열린 평탄 공간, 청자 자리의 쌍, p = 1: 파일 그대로
+    const file = [L, Rc];
+    const back = diff(R(scene({ shape: 'free', pass: 1, pair: true, pos: [3.5, 1.5, 1.5, 0, 0], yaw: 40 }), L, Rc), file);
+    if (!(back < 1e-9)) fail(`pair at 1 in open space vs the file: ${back}`);
+    // a room at 1: the file on its own ear plus the room minus its direct sound (= minus the free-space render) / 방에서 1: 파일 + (방 − 직접음)
+    const free = R(scene({ shape: 'free' }), L), fileL = [L, new Float32Array(n)];
+    const one = diff(R(scene({ pass: 1 }), L), add([1, fileL], [1, plain], [-1, free]));
+    const half = diff(R(scene({ pass: 0.5 }), L), add([0.5, fileL], [1, plain], [-0.5, free]));
+    const mix = diff(R(scene({ pass: 1, ch: 'mix' }), L), add([1, [L, L]], [1, plain], [-1, free]));
+    if (!(one < 1e-5) || !(half < 1e-5) || !(mix < 1e-5)) fail(`room at 1 / 0.5 / mix: ${one}, ${half}, ${mix}`);
+    // a curve 1 → 0 under a world envelope (wall absorption): the file once, the direct sound carries (1 − p)·x / 세계 엔벨로프와 함께 1 → 0
+    const pOf = (tt) => Math.min(1, Math.max(0, 1 - tt / len));
+    const wEnv = { path: 'world.shape.wallAbsorption', points: [[0, 0.1], [len, 0.8]] };
+    const curve = R(scene({ env: [{ path: 'sources.@a.passthrough', points: [[0, 1], [len, 0]] }, wEnv] }), L);
+    const pL = L.map((v, i) => v * pOf(i / SR));
+    const want = add([1, [pL, new Float32Array(n)]], [1, R(scene({ env: [wEnv] }), L)], [-1, R(scene({ shape: 'free' }), pL)]);
+    const env = diff(curve, want);
+    if (!(env < 1e-5)) fail(`curve 1 → 0 with a world envelope: ${env}`);
+    return `differences / peak: p = 0 ${zero.toExponential(1)}; pair at 1 vs file ${back.toExponential(1)}; room at 1 ${one.toExponential(1)}, 0.5 ${half.toExponential(1)}, mix ${mix.toExponential(1)}; curve with world envelope ${env.toExponential(1)}`;
+  } },
+  { group: 'passthrough', name: 'passthrough on a moving source: at 1 the Doppler of the direct sound is gone and that of the reflections stays', run() {
+    const len = 0.6, n = Math.round(len * SR);
+    const x = Float32Array.from({ length: n }, (_, i) => Math.sin((2 * Math.PI * 700 * i) / SR) * Math.min(1, i / 480, (n - i) / 480));
+    const scene = (shape, pass) => {
+      const sc = defaultScene();
+      sc.world.shape.type = shape; sc.world.shape.maxOrder = 1; sc.render.irLength = 0.3;
+      sc.signals = [makeSignal({ id: 'f', kind: 'file', file: { name: 'f' }, channels: 1, duration: len })];
+      sc.sources = [makeSource({ id: 'a', signal: 'f', channel: 0, position: [1, 4, 1.5, 0, 0], passthrough: pass, motion: { type: 'line', to: [6, 4, 1.5], duration: len, start: 0 } })];
+      return normalizeScene(sc);
+    };
+    const R = (sc) => renderScene(sc, new Map([['f', { channels: [x] }]])).channels;
+    const diff = (a, b) => { let d = 0, p = 0; for (let c = 0; c < 2; c++) for (let i = 0; i < Math.max(a[c].length, b[c].length); i++) { d = Math.max(d, Math.abs((a[c][i] || 0) - (b[c][i] || 0))); p = Math.max(p, Math.abs(b[c][i] || 0)); } return d / p; };
+    const room = R(scene('room', 0)), free = R(scene('free', 0)), at1 = R(scene('room', 1));
+    const want = [0, 1].map((c) => { const o = new Float32Array(Math.max(room[c].length, free[c].length, n)); for (let i = 0; i < room[c].length; i++) o[i] += room[c][i]; for (let i = 0; i < free[c].length; i++) o[i] -= free[c][i]; if (c === 0) for (let i = 0; i < n; i++) o[i] += x[i]; return o; });
+    const d = diff(at1, want);
+    if (!(d < 1e-4)) fail(`moving source at 1 vs file + room − free: ${d}`);
+    return `difference / peak ${d.toExponential(1)} (direct path chosen again every trajectory segment)`;
+  } },
+  { group: 'passthrough', name: 'pairs: the follower keeps its offset under the leader\'s curves and motion, shares its passthrough, survives the file; bad links and older files', run() {
+    const sc = defaultScene();
+    sc.signals = [makeSignal({ id: 'f', kind: 'file', file: { name: 'f' }, channels: 2, duration: 2 })];
+    sc.sources = [
+      makeSource({ id: 'a', signal: 'f', channel: 0, position: [1, 2, 1, 0, 0], passthrough: 0.7, motion: { type: 'orbit', center: [3, 3], period: 2, start: 0 } }),
+      makeSource({ id: 'b', signal: 'f', channel: 1, position: [9, 9, 9, 0, 0], passthrough: 0, pair: { of: 'a', offset: [0.3, 0, 0.1, 0.5, 0] }, motion: { type: 'line', to: [0, 0, 0], duration: 1, start: 0 } }),
+      makeSource({ id: 'c', signal: 'f', channel: 0, position: [1, 1, 1, 0, 0], pair: { of: 'b', offset: [1, 0, 0, 0, 0] } }), // follows a follower: unlinked / 따라가는 음원을 따름: 끊김
+      makeSource({ id: 'd', signal: 'f', channel: 0, position: [1, 1, 1, 0, 0], pair: { of: 'nobody', offset: [1, 0, 0, 0, 0] } }),
+    ];
+    sc.envelopes = [
+      { path: 'sources.@a.position.2', points: [[0, 1], [2, 3]] },
+      { path: 'sources.@a.passthrough', points: [[0, 1], [2, 0]] },
+      { path: 'sources.@b.position.0', points: [[0, 5], [2, 6]] }, // a follower's own place: dropped / 따라가는 음원 자신의 위치: 버림
+      { path: 'sources.@b.pair.offset.0', points: [[0, 0.3], [2, 0.9]] },
+      { path: 'sources.@b.gainDb', points: [[0, 0], [2, -6]] },
+    ];
+    const s = normalizeScene(JSON.parse(JSON.stringify(sc)));
+    const [a, b, c, d] = s.sources;
+    if (!b.pair || c.pair || d.pair) fail(`links kept: b ${!!b.pair}, c ${!!c.pair}, d ${!!d.pair}`);
+    if (b.position.join() !== '1.3,2,1.1,0.5,0' || b.motion.type !== 'fixed' || b.passthrough !== 0.7) fail(`follower not put at its leader: ${b.position} ${b.motion.type} ${b.passthrough}`);
+    if (s.envelopes.map((e) => e.path).join() !== 'sources.@a.position.2,sources.@a.passthrough,sources.@b.pair.offset.0,sources.@b.gainDb') fail(`envelopes kept: ${s.envelopes.map((e) => e.path)}`);
+    const pa = makeSourcePositionAt(s, a, sourcePositionAt), pb = makeSourcePositionAt(s, b, sourcePositionAt);
+    const A = new Float64Array(5), B = new Float64Array(5);
+    let worst = 0;
+    for (const tt of [0, 0.37, 1, 1.5, 2]) {
+      pa(tt, A); pb(tt, B);
+      const off = [0.3 + 0.3 * tt, 0, 0.1, 0.5, 0];
+      for (let k = 0; k < 5; k++) worst = Math.max(worst, Math.abs(B[k] - A[k] - off[k]));
+    }
+    if (!(worst < 1e-12)) fail(`offset not kept: ${worst}`);
+    if (!sourceMoves(s, b)) fail('a follower of a moving leader must move');
+    const pt = [sourcePassthrough(s, a), sourcePassthrough(s, b)].map((q) => q.at(1.5));
+    if (Math.abs(pt[0] - 0.25) > 1e-12 || pt[1] !== pt[0]) fail(`shared passthrough ${pt}`);
+    if (JSON.stringify(normalizeScene(JSON.parse(serializeScene(s)))) !== JSON.stringify(s)) fail('a scene with a pair does not survive save / load');
+    // an older file: sources get passthrough 0 and no pair, nothing else changes / 예전 파일: 통과 0, 쌍 없음
+    const old = JSON.parse(serializeScene(normalizeScene(defaultScene())));
+    old.sources = [{ id: 'z', name: 'z', signal: null, channel: 'mix', gainDb: -3, position: [1, 2, 3, 0, 0], motion: { type: 'fixed' } }];
+    const o = normalizeScene(old).sources[0];
+    if (o.passthrough !== 0 || 'pair' in o || o.gainDb !== -3) fail(`older source now ${JSON.stringify(o)}`);
+    return `follower = leader + offset within ${worst.toExponential(1)} over an orbit with z and offset curves; c (follows a follower) and d (missing leader) unlinked; its own position curve dropped; passthrough shared (${pt[0]}); round trip stable; older source unchanged`;
+  } },
+  // output stage (dsp/output.js, dsp/loudness.js, ui/outputbus.js) — the same checks as Flexatone's, plus the offline pass
+  // 출력 단계 — Flexatone과 같은 점검에 오프라인 통과 점검을 더함
+  { group: 'output', name: 'fader tapers A / B, meter mapping, modes, clamps', run() {
+    const A = createDbTaper({ dbMin: -60, mode: 'linear' });
+    if (A.normToAmp(0) !== 0) fail('A: x = 0 must be silence');
+    near(A.normToAmp(1), 1, 1e-12, 'A: x = 1 → 0 dB');
+    near(A.normToDb(0.5), -30, 1e-9, 'A: linear dB');
+    near(A.ampToNorm(A.normToAmp(0.37)), 0.37, 1e-9, 'A: round trip');
+    const B = createDbTaper({ dbMin: -60, mode: 'daw', knee: 0.15 });
+    near(B.normToAmp(0.15), B.eps, 1e-12, 'B: knee amplitude = ε');
+    near(B.normToAmp(0.075), B.eps / 2, 1e-12, 'B: linear below the knee');
+    near(B.normToDb(0.15 + 0.85 / 2), -30, 1e-9, 'B: dB linear above the knee');
+    for (const x of [0.03, 0.1, 0.2, 0.6, 0.99]) near(B.ampToNorm(B.normToAmp(x)), x, 1e-9, `B: round trip ${x}`);
+    for (let x = 0.001, prev = 0; x <= 1; x += 0.001) { const v = B.normToAmp(x); if (v < prev) fail(`B not monotonic at ${x}`); prev = v; }
+    if (A.meterTicks(15).map((k) => k.x.toFixed(2)).join() !== '0.00,0.25,0.50,0.75,1.00') fail('meter ticks not equally spaced');
+    near(A.meterNorm(Math.pow(10, -45 / 20)), 0.25, 1e-9, 'meter −45 dB');
+    const d = createDefaultOutputConfig();
+    near(faderAmp(d), 1, 1e-12, 'default fader = unity');
+    if (!outputIsNeutral(d)) fail('the default output stage must leave the sound alone');
+    near(faderDb({ ...d, faderNorm: faderNormForDb(d, -18) }), -18, 1e-9, 'typed dB → fader');
+    near(outputAmpFor({ ...d, mode: 'amp', ampLevel: 0.25 }), 0.25, 1e-12, 'amp mode = linear amplitude');
+    near(outputAmpFor({ ...d, mode: 'sone' }, -6), Math.pow(10, -6 / 20), 1e-12, 'sone mode uses the lock gain');
+    if (normalizeOutputConfig({ mode: 'amp', ampLevel: 3 }).ampLevel !== 1) fail('amp must clamp to 1');
+    if (normalizeOutputConfig({ mode: 'x', dbMin: -500 }).mode !== 'db' || normalizeOutputConfig({ dbMin: -500 }).dbMin !== -120) fail('mode / dbMin clamps');
+    return 'A: −30 dB at half travel; B: continuous at the knee (ε), monotonic, round trips; meter ticks every 15 dB equally spaced; −18 dB typed → −18 dB; default = unity';
+  } },
+  { group: 'output', name: 'loudness: 1 kHz at 40 dB SPL ≈ 1 sone, +10 dB ≈ ×2, masking, silence; Loudness Lock converges', run() {
+    const an = new LoudnessAnalyzer(SR, { fullScaleDbSpl: 90 });
+    const buf = new Float32Array(128);
+    let n = 0;
+    const feed = (freq, dbSpl, blocks = 120) => {
+      const amp = Math.pow(10, (dbSpl - 90) / 20);
+      for (let b = 0; b < blocks; b++) { for (let i = 0; i < 128; i++, n++) buf[i] = amp * Math.sin((2 * Math.PI * freq * n) / SR); an.push(buf, null, 128); }
+      return an.totalSone;
+    };
+    const refs = [an.ring, an.re, an.im, an.bandI, an.excI, an.specific];
+    const s40 = feed(1000, 40);
+    near(s40, 1, 0.15, '1 kHz @ 40 dB SPL (sone)');
+    const s50 = feed(1000, 50);
+    if (!(s50 / s40 > 1.7 && s50 / s40 < 2.6)) fail(`+10 dB gave ×${(s50 / s40).toFixed(2)}, expected about ×2`);
+    const s100 = feed(100, 40);
+    if (!(s100 < s40)) fail('100 Hz must be quieter than 1 kHz at the same SPL');
+    const s3k = feed(3300, 40);
+    if (!(s3k > s40)) fail('3.3 kHz (ear-canal resonance) must be louder');
+    feed(1000, 80);
+    if (!(an.maskDb[11] > an.maskDb[5])) fail('upward masking must spread further at 80 dB');
+    if (!refs.every((r, i) => r === [an.ring, an.re, an.im, an.bandI, an.excI, an.specific][i])) fail('buffers reallocated');
+    an.pushSilence(4096);
+    if (!(an.totalSone < 1e-3)) fail('silence must give 0 sone');
+    const pkt = new Float32Array(an.packetSize);
+    an.writePacket(pkt);
+    if (pkt.length !== 101) fail(`packet size ${pkt.length}`);
+    const cfg = { ...createDefaultOutputConfig(), mode: 'sone', soneTarget: 4 };
+    let db = 0;
+    for (let k = 0; k < 200; k++) db = loudnessLockStep(db, 8 * Math.pow(10, (LOCK_ALPHA / 10) * db), cfg);
+    near(8 * Math.pow(10, (LOCK_ALPHA / 10) * db), 4, 0.05, 'lock reaches the target (sone)');
+    if (loudnessLockStep(-3, 0, cfg) !== -3) fail('silence must hold the lock gain');
+    const src = buildLoudnessWorkletSource();
+    if (LoudnessAnalyzer.toString().includes('import') || !src.includes('registerProcessor')) fail('worklet source not self-contained');
+    return `1 kHz: ${s40.toFixed(3)} sone at 40 dB, ×${(s50 / s40).toFixed(2)} at 50 dB; 100 Hz ${s100.toFixed(2)}, 3.3 kHz ${s3k.toFixed(2)}; lock gain ${db.toFixed(2)} dB`;
+  } },
+  { group: 'output', name: 'EQ: clamps, flat when off, drawn curve = BiquadFilterNode response', run() {
+    const d = normalizeOutputEq(null);
+    if (d.on || eqIsActive({ ...d, on: true })) fail('EQ must be off and flat by default');
+    const c = normalizeOutputEq({ on: true, low: { f: 5, g: 99 }, mid: { q: -1 }, highCut: { on: true, f: 1e6 } });
+    if (c.low.f !== 20 || c.low.g !== 18 || c.mid.q < 0.3 || c.highCut.f !== 20000) fail('EQ clamps');
+    for (const b of eqBiquads({ ...d, on: true }, SR)) near(biquadMagDb(biquadCoefs(b, SR), 1000, SR), 0, 1e-9, `${b.key} flat`);
+    near(eqResponseDb({ on: true, lowCut: { on: true, f: 80 } }, [80], SR)[0], -3.01, 0.05, 'low cut at its frequency (dB)');
+    near(eqResponseDb({ on: true, highCut: { on: true, f: 15000 } }, [15000], SR)[0], -3.01, 0.05, 'high cut at its frequency (dB)');
+    near(eqResponseDb({ on: true, mid: { f: 1000, g: -6, q: 2 } }, [1000], SR)[0], -6, 1e-6, 'peak gain at its frequency (dB)');
+    const eq = { on: true, lowCut: { on: true, f: 80 }, low: { f: 150, g: 4 }, mid: { f: 1200, g: -6, q: 2 }, high: { f: 6000, g: 3 }, highCut: { on: true, f: 15000 } };
+    const freqs = [30, 80, 150, 500, 1200, 3000, 6000, 12000, 15000, 20000];
+    const r = eqResponseDb(eq, freqs, SR);
+    const ctx = new OfflineAudioContext(1, 128, SR);
+    const f32 = new Float32Array(freqs), mag = new Float32Array(freqs.length), ph = new Float32Array(freqs.length), tot = new Float32Array(freqs.length);
+    for (const b of eqBiquads(eq, SR)) {
+      const node = ctx.createBiquadFilter();
+      node.type = b.type; node.frequency.value = b.frequency; node.Q.value = b.Q; node.gain.value = b.gain;
+      node.getFrequencyResponse(f32, mag, ph);
+      for (let i = 0; i < freqs.length; i++) tot[i] += 20 * Math.log10(Math.max(1e-15, mag[i]));
+    }
+    let worst = 0;
+    for (let i = 0; i < freqs.length; i++) { near(r[i], tot[i], 0.05, `matches BiquadFilterNode at ${freqs[i]} Hz`); worst = Math.max(worst, Math.abs(r[i] - tot[i])); }
+    return `cuts −3.01 dB at their frequency, peak −6 dB; largest difference from BiquadFilterNode over 10 frequencies ${worst.toExponential(2)} dB`;
+  } },
+  { group: 'output', name: 'offline output pass: neutral leaves the sound bit for bit, fader scales, limiter holds the ceiling', async run() {
+    const n = SR / 2;
+    const x = new Float32Array(n);
+    for (let i = 0; i < n; i++) x[i] = 2 * Math.sin((2 * Math.PI * 440 * i) / SR); // +6 dBFS sine / +6 dBFS 사인
+    const d = createDefaultOutputConfig();
+    const same = await renderThroughOutput([x, x], SR, d);
+    let diff = 0;
+    for (let i = 0; i < n; i++) diff = Math.max(diff, Math.abs(same[0][i] - x[i]), Math.abs(same[1][i] - x[i]));
+    if (diff !== 0) fail(`neutral stage changed the sound by ${diff}`);
+    const half = await renderThroughOutput([x], SR, { ...d, faderNorm: faderNormForDb(d, -6) });
+    near(half[0][1000] / x[1000], Math.pow(10, -6 / 20), 1e-6, 'fader −6 dB (gain)');
+    const lim = await renderThroughOutput([x, x], SR, { ...d, limiter: true, limiterCeilDb: -1 });
+    let peak = 0;
+    for (let i = SR / 10; i < n; i++) peak = Math.max(peak, Math.abs(lim[0][i]));
+    const ceil = Math.pow(10, -1 / 20);
+    if (!(peak <= ceil * 1.02)) fail(`limited peak ${dB(peak).toFixed(2)} dBFS above the −1 dBFS ceiling`);
+    if (!(peak > ceil * 0.7)) fail(`limited peak ${dB(peak).toFixed(2)} dBFS, far below the ceiling`);
+    return `neutral: identical; −6 dB fader: ×${(half[0][1000] / x[1000]).toFixed(4)}; +6 dBFS sine limited at −1 dBFS ceiling → peak ${dB(peak).toFixed(2)} dBFS`;
+  } },
+  { group: 'preview', name: 'long preview: head + continuation chunks (no fades) add up to one render of the whole window', run() {
+    // the Worker's continuation (engine/worker.js): head through previewScene with fade off, then chunks of the frozen
+    // scene rendered with fade off and overlap-added at their offset / 앞부분 + 이어 계산 조각의 합 = 통째 렌더
+    const sc = defaultScene();
+    const n = 4 * SR;
+    const x = new Float32Array(n);
+    let seed = 7;
+    for (let i = 0; i < n; i++) { seed = (seed * 16807) % 2147483647; x[i] = seed / 2147483647 - 0.5; }
+    const sig = makeSignal({ name: 'noise.wav', kind: 'file', file: { name: 'noise.wav' }, channels: 1, duration: 4 });
+    sc.signals = [sig];
+    sc.sources = [makeSource({ signal: sig.id, position: [2, 3.5, 1.5, 0, 0] })];
+    const signals = new Map([[sig.id, { channels: [x] }]]);
+    const t0 = 0.5, head = 1, total = 3, chunk = 0.7;
+    const whole = renderScene(sc, signals, { window: [t0, t0 + total], fade: false, ctx: prepare(sc, { maxPaths: 200000 }) }).channels;
+    const sum = [new Float32Array(whole[0].length + SR), new Float32Array(whole[0].length + SR)];
+    const add = (chs, off) => { for (let c = 0; c < 2; c++) for (let i = 0; i < chs[c].length && off + i < sum[c].length; i++) sum[c][off + i] += chs[c][i]; };
+    add(previewScene(sc, signals, { mode: 'scene', t0, length: head, fade: false }).audio, 0);
+    const frozen = sceneAt(sc, t0 + head, normalizeScene, 'all');
+    const ctx = prepare(frozen, { maxPaths: 200000 });
+    let pieces = 1;
+    for (let t = t0 + head; t < t0 + total - 1e-9; t = Math.min(t0 + total, t + chunk)) {
+      add(renderScene(frozen, signals, { window: [t, Math.min(t0 + total, t + chunk)], fade: false, ctx }).channels, Math.round((t - t0) * SR));
+      pieces++;
+    }
+    let peak = 0, diff = 0;
+    for (let c = 0; c < 2; c++) for (let i = 0; i < whole[c].length; i++) { peak = Math.max(peak, Math.abs(whole[c][i])); diff = Math.max(diff, Math.abs(whole[c][i] - sum[c][i])); }
+    if (!(peak > 0)) fail('silent render');
+    if (!(diff <= 1e-5 * peak)) fail(`largest difference ${dB(diff / peak).toFixed(1)} dB below the peak`);
+    return `${pieces} pieces vs one render of ${total} s: largest difference ${diff === 0 ? '0' : `${dB(diff / peak).toFixed(1)} dB`} re peak`;
   } },
 ];

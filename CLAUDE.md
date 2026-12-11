@@ -25,6 +25,21 @@ Read this before changing anything in this folder. What the app is, how to run i
 6. **Honest physics:** a real-world constant that was scaled is written into `world.exaggerations`; a model that is not
    exact says so in its file header (what it gets right, what it does not).
    과장한 현실 상수는 `world.exaggerations`에 기록하고, 근사 모델은 파일 머리말에 한계를 적는다.
+7. **Every control can be enveloped; every slider resets.** A number field is made with `num()` in `ui/app.js`, never a
+   bare `<input type=number>`: when it shows a number of the scene, `num()` finds its path (`detectPath`,
+   `core/envelope.js`) and adds the envelope box by itself — so read the value from `state.scene` inside the getter,
+   and do not show a derived number (dB of a factor, …) in a field meant to be enveloped. A slider is made with
+   `slider()` (double-click = back to its default from `defaultScene()`), and sits in the same `row()` as its number
+   field so an open envelope also stills it. A new scene number must work when an envelope writes it at any time:
+   its clamp lives in `normalizeScene`, and a value that only the source or the signal may vary over time is handled
+   in `engine/render.js` like the source gain and position (exactly), everything else falls to the
+   world-at-emission-time blocks. Leave the box out only with `envelope: false` and a reason in a comment (a browser
+   preference, not the scene; signal parameters — shaping a sound over time is Flexatone's). A new check proves a
+   constant envelope on the new number changes nothing.
+   모든 조절기는 엔벨로프가 가능하고 모든 슬라이더는 더블클릭으로 기본값. 숫자 칸은 `num()`(장면의 수면 엔벨로프 상자가
+   자동으로 붙음; getter 안에서 `state.scene`을 읽을 것), 슬라이더는 `slider()`(더블클릭 = `defaultScene()`의 기본값)로
+   만들고 같은 `row()`에 둔다. 새 장면 값은 엔벨로프가 언제든 써 넣어도 되도록 범위를 `normalizeScene`에 둔다.
+   빼려면 `envelope: false`와 이유 주석. 일정한 엔벨로프가 아무것도 바꾸지 않음을 점검으로 보인다.
 
 ## 2. Checks / 점검
 
@@ -43,15 +58,20 @@ next free number. 모든 업데이트는 `CHANGELOG.md` 맨 위에 항목을 남
 
 ## 4. Git / 깃
 
-Order: change → checks (§2) → `CHANGELOG.md` entry (§3) → local commit → report. **Push only when the user says so**,
-each time; a finished update does not imply a push.
-순서: 변경 → 점검 → 로그 → 로컬 커밋 → 보고. **push는 사용자가 그때그때 지시할 때만.**
+**No commit and no push unless the user says so.** Each time: "commit" covers a commit only, "push" (or "commit and push")
+covers that one push; an earlier instruction does not carry over to later work, and a finished update implies neither.
+**사용자가 지시하기 전에는 커밋도 푸시도 하지 않는다.** 지시는 그때 한 번에만 해당하며, 업데이트가 끝났다고 커밋·푸시하지 않는다.
 
+Order: change → checks (§2) → `CHANGELOG.md` entry (§3) → report, leaving the changes uncommitted. Commit / push only
+when told. The site https://changjinha.github.io/microphony/ is served from `main` (GitHub Pages), so a push publishes.
+순서: 변경 → 점검 → 로그 → 보고 (커밋하지 않은 채로). 커밋·푸시는 지시가 있을 때만. `main`에 푸시하면 GitHub Pages 사이트에 바로 반영된다.
+
+When told to commit:
 - Stage only your own files (`git add <files> CHANGELOG.md`), never `git add .` / `-A`; check `git status --short` first.
 - Commit message: `v0.MINOR.PATCH: <one-line summary>` with the number just logged.
 - Never `--force`, `--no-verify`, history rewrites, or committing secrets / `.claude/settings.local.json`.
 - If a requested push fails, do not force: try `git pull --rebase` once, otherwise stop and report the exact error.
-- Say in the report whether a commit / push happened.
+- Say in the report whether a commit / push happened, and list what is left uncommitted.
 
 ## 5. Sister project: Flexatone / 자매 프로젝트 Flexatone
 

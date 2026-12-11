@@ -31,6 +31,15 @@ export function cameraFrame(cam) {
 }
 
 /**
+ * The floor directions of a view, as [x, y] unit vectors: `right` is the camera's right (always level), `forward`
+ * is z × right — away from the eye, and up the screen in the top view. / 보기의 바닥면 방향: 오른쪽, 그리고 눈에서 멀어지는 쪽
+ */
+export function floorAxes(cam) {
+  const az = (cam.azimuth * Math.PI) / 180, ca = Math.cos(az), sa = Math.sin(az);
+  return { right: [ca, sa], forward: [-sa, ca] };
+}
+
+/**
  * A projector for a canvas of w × h CSS pixels.
  *   project(p, out) → out = [sx, sy, depth]; depth ≤ near means behind the eye (perspective only)
  *   ray(sx, sy) → { origin, dir }   the line of sight through a pixel

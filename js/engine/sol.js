@@ -22,7 +22,7 @@
  * exponentially), at most 16 are kept, and a path that falls between grid points can be missed.
  */
 
-import { MIN_DISTANCE, pathGains } from './basis.js';
+import { MIN_DISTANCE, pathGains, turnPath } from './basis.js';
 
 const H = 1 / 32, EPS = 1e-5, REACH = 14, SLOTS = 16, NB = 48, NA = 17, KMAX = 4;
 
@@ -189,7 +189,7 @@ export function solDistance(R, p, q) {
 /** Point listener in Sol. / Sol의 점 청자 */
 export function makeSolProvider(scene, basis, { maxDist = Infinity } = {}) {
   const { world, listener } = scene;
-  const R = world.geometry.radius, c = basis.c, K = basis.K, bands = basis.bands;
+  const R = world.geometry.radius, c = basis.c, K = basis.K;
   const lp = listener.position;
   const reach = Math.min(REACH, (Number.isFinite(maxDist) ? maxDist : 100) / R);
   const notes = [];
@@ -226,8 +226,8 @@ export function makeSolProvider(scene, basis, { maxDist = Infinity } = {}) {
         const L = Math.max(MIN_DISTANCE, ray.s * R);
         P.delay[i] = L / c;
         const f = L / Math.max(R * Math.sqrt(Math.abs(ray.J)), MIN_DISTANCE);
-        pathGains(basis, L, ray.mu & 2 ? -f : f, P.gain, i * K);
-        if (ray.mu & 1) for (let n = 0; n < bands; n++) { P.gain[i * K + n * 2 + 1] = P.gain[i * K + n * 2]; P.gain[i * K + n * 2] = 0; }
+        pathGains(basis, L, f, P.gain, i * K);
+        turnPath(basis, P.gain, i * K, ray.mu);
         P.dir[i * 3] = ray.d[0]; P.dir[i * 3 + 1] = ray.d[1]; P.dir[i * 3 + 2] = ray.d[2];
       }
       return P;

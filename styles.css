@@ -99,4 +99,50 @@ canvas.top:focus { outline: none; }
 .light-bar .check { margin: 0; white-space: nowrap; }
 .light-bar > .muted { flex: none; }
 .light-bar { overflow-x: auto; }
+.cam-bar select, .cam-bar .segs { flex: none; }
+.transport { border-top: 1px solid var(--line); }
+.transport .transport-time { font-variant-numeric: tabular-nums; min-width: 9em; }
 canvas.timeline { flex: none; width: 100%; height: 40px; display: block; border-top: 1px solid var(--line); cursor: ew-resize; touch-action: none; }
+
+/* output stage strip (ui/output.js), as Flexatone's Loudness Manager / 출력 스트립 */
+.out-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 4px 14px; border-bottom: 1px solid var(--line); background: #13161b; flex: none; font-size: 12px; }
+.out-strip [hidden], .out-panels[hidden], .out-panel[hidden] { display: none !important; }
+.out-strip button { padding: 2px 8px; font-size: 11px; }
+.out-strip .seg { padding: 2px 8px; }
+.out-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.09em; color: var(--accent); white-space: nowrap; }
+.out-num { width: 52px !important; font-size: 11px; padding: 2px 4px !important; text-align: right; font-variant-numeric: tabular-nums; }
+.out-num.wide { width: 60px !important; }
+.out-unit { min-width: 16px; white-space: nowrap; font-size: 11px; }
+.out-strip input[type=range].out-fader { flex: 0 1 140px; min-width: 90px; }
+.out-meter { width: 200px; height: 22px; display: block; border: 1px solid var(--line); border-radius: 4px; background: #0b0d11; }
+.out-sone { min-width: 150px; font: 11px ui-monospace, monospace; color: #fcd34d; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.out-gr { min-width: 44px; font: 10px ui-monospace, monospace; color: #fda4af; }
+.out-lock { font: 10px ui-monospace, monospace; color: #7dd3fc; }
+.out-on-green { color: #6ee7b7; }
+.out-on-red { background: #be123c !important; border-color: #e11d48 !important; color: #fff; }
+.out-strip .unit .muted { font-size: 11px; white-space: nowrap; }
+.out-strip.folded > :not(.out-title):not(.out-meter) { display: none; }
+.out-panels { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 6px 14px; border-bottom: 1px solid var(--line); background: #13161b; flex: none; max-height: 36vh; overflow: auto; }
+.out-panel { display: flex; flex-direction: column; gap: 4px; flex: 1 1 440px; min-width: 0; }
+.out-panel .row { flex-wrap: wrap; margin: 0; }
+.out-bands { width: 100%; height: 130px; display: block; border: 1px solid var(--line); border-radius: 6px; background: #0b0d11; }
+.out-eq { width: 100%; height: 130px; display: block; border: 1px solid var(--line); border-radius: 6px; background: #0b0d11; touch-action: none; cursor: crosshair; }
+.out-bandrow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.out-band { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border: 1px solid var(--line); border-radius: 5px; background: #0f1115; font-size: 11px; }
+.out-band i { color: var(--muted); font-style: normal; }
+.out-band .seg { padding: 1px 6px; border-radius: 4px; margin: 0; }
+.dim { opacity: 0.55; }
+main { overflow: hidden; } /* a short window must not scroll the page under the output panels / 짧은 창에서 페이지가 밀리지 않게 */
+
+/* envelopes (ui/envelope.js) / 엔벨로프 */
+.env-field { display: inline-flex; align-items: center; gap: 2px; }
+.env-box { width: 11px; height: 11px; margin: 0; opacity: 0.45; cursor: pointer; accent-color: var(--accent); }
+.env-box:hover, .env-field.on .env-box { opacity: 1; }
+.env-field.on input[type=number] { color: var(--accent); }
+.row-env > .env { margin: 2px 0 8px; padding: 4px 6px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel2); }
+.env-head { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+.env-strip { display: block; width: 100%; height: 56px; cursor: crosshair; touch-action: none; background: #0f1115; border-radius: 4px; }
+.env-text { width: 100%; box-sizing: border-box; margin-top: 4px; font: 11px ui-monospace, monospace; }
+.sw-strip { height: 34px; cursor: copy; }
+.sw-pick { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+.sw-pick select { font-size: 11px; padding: 0 2px; }

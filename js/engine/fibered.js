@@ -34,7 +34,7 @@
  * geodesic. Geometric acoustics, leading term. Checked: on κ = 4τ² it reproduces the exact S³ solution.
  */
 
-import { MIN_DISTANCE, pathGains } from './basis.js';
+import { MIN_DISTANCE, pathGains, turnPath } from './basis.js';
 import { sl2Geodesics } from './sl2.js';
 
 const wrapPi = (x) => x - 2 * Math.PI * Math.round(x / (2 * Math.PI));
@@ -193,7 +193,7 @@ export function makeFiberedProvider(scene, basis, base, { maxDist = Infinity, ma
   const { world, listener } = scene;
   const prm = fiberedParams(world);
   const { kappa } = prm, tau = Math.abs(prm.tau), flip = prm.tau < 0 ? -1 : 1;
-  const c = basis.c, K = basis.K, bands = basis.bands;
+  const c = basis.c, K = basis.K;
   const far = Number.isFinite(maxDist) ? maxDist : 100;
   const notes = [];
   let count, solve;
@@ -231,8 +231,8 @@ export function makeFiberedProvider(scene, basis, base, { maxDist = Infinity, ma
         const L = Math.max(MIN_DISTANCE, rows[o]), mu = rows[o + 6];
         P.delay[i] = L / c;
         const f = L / Math.sqrt(Math.max(Math.abs(rows[o + 4]), MIN_DISTANCE * L));
-        pathGains(basis, L, mu & 2 ? -f : f, P.gain, i * K);
-        if (mu & 1) for (let n = 0; n < bands; n++) { P.gain[i * K + n * 2 + 1] = P.gain[i * K + n * 2]; P.gain[i * K + n * 2] = 0; }
+        pathGains(basis, L, f, P.gain, i * K);
+        turnPath(basis, P.gain, i * K, mu);
         P.dir[i * 3] = rows[o + 1]; P.dir[i * 3 + 1] = flip * rows[o + 2]; P.dir[i * 3 + 2] = rows[o + 3];
       }
       return P;

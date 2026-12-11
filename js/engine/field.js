@@ -22,7 +22,7 @@
  * Geometric acoustics: right when the medium changes slowly over a wavelength. Free flat space, point listener.
  */
 
-import { MIN_DISTANCE, pathGains } from './basis.js';
+import { MIN_DISTANCE, pathGains, turnPath } from './basis.js';
 
 /** f and ∇f of the world's field, or null when the medium is uniform. `eval(p, g)` returns f and writes ∇f into g. */
 export function fieldOf(world) {
@@ -145,7 +145,7 @@ const GRID = 11, SLOTS = 5;
 export function makeFieldProvider(scene, basis, field, { maxDist = Infinity } = {}) {
   const { listener } = scene;
   if (listener.type !== 'point') throw new Error('a sound-speed field needs the point listener');
-  const c0 = basis.c, K = basis.K, bands = basis.bands;
+  const c0 = basis.c, K = basis.K;
   const lis = [listener.position[0], listener.position[1], listener.position[2]];
   const count = field.centre ? SLOTS : 1;
   const g = [0, 0, 0];
@@ -207,8 +207,8 @@ export function makeFieldProvider(scene, basis, field, { maxDist = Infinity } = 
         P.delay[i] = ray.T;
         const L = Math.max(MIN_DISTANCE, ray.s);
         const amp = Math.sqrt(fs / fl) / Math.sqrt(Math.max(Math.abs(ray.J), MIN_DISTANCE * MIN_DISTANCE));
-        pathGains(basis, L, (ray.mu & 2 ? -1 : 1) * L * amp, P.gain, i * K);
-        if (ray.mu & 1) for (let n = 0; n < bands; n++) { P.gain[i * K + n * 2 + 1] = P.gain[i * K + n * 2]; P.gain[i * K + n * 2] = 0; }
+        pathGains(basis, L, L * amp, P.gain, i * K);
+        turnPath(basis, P.gain, i * K, ray.mu);
         P.dir[i * 3] = ray.d[0]; P.dir[i * 3 + 1] = ray.d[1]; P.dir[i * 3 + 2] = ray.d[2];
       }
       return P;

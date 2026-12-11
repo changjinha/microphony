@@ -15,8 +15,18 @@
  *             head-shadow filter H(s) = (α·s + β)/(s + β) = α + (1 − α)·β/(s + β), β = 2c/a. Per ear the two buses are
  *             "as is" (weight α) and "through the one-pole low-pass β/(s+β)" (weight 1 − α), so the filter is exact for
  *             every direction without a table. It is a model, not a measured HRTF: left/right and distance cues are
- *             there, front/back and elevation cues are not. The head is a human head in air (c = 343 m/s, a = 8.75 cm)
- *             whatever the world's medium is — translation belongs to the human side.
+ *             there, front/back and elevation cues are not.
+ *             Which medium the head is in (translation.head):
+ *               'air'     (default) a human head in air (c = 343 m/s, a = 8.75 cm) whatever the world's medium is:
+ *                         a listener who hears that medium the way we hear air. Translation belongs to the human side.
+ *               'medium'  the same head put into the world's medium: c is the world's speed of sound. A rigid sphere's
+ *                         response depends on frequency only through ω·a/c, so this is exact for the model — in water
+ *                         (c × 4.3) the time difference shrinks 4.3 times and the head's shadow starts 4.3 times higher.
+ *                         What it leaves out: under water a real head is not rigid (flesh is nearly water) and the
+ *                         sound reaches the inner ear through the skull, so real direction cues are weaker still and
+ *                         sensitivity drops. Sphere model only; a measured HRIR set stays as it was measured, in air.
+ *             머리가 놓인 매질: 'air' = 언제나 공기 속 사람 머리 (그 매질을 우리가 공기를 듣듯 듣는 청자),
+ *             'medium' = 같은 머리를 세계의 매질에 넣음 (단단한 구 모델로는 정확; 실제 물속에서는 골전도 때문에 단서가 더 약함).
  *   measured  G = 2, per = Q. A measured HRIR set reduced to an onset delay per ear plus Q principal components
  *             (audio/hrir.js). The buses are the components; finalize convolves each with its component.
  *             측정된 HRIR 세트: 귀마다 시작 지연 + 주성분 Q개. 버스가 곧 성분.
@@ -70,7 +80,8 @@ export function makeTranslation(scene, sampleRate, resources = {}) {
     return measured(resources.hrir, rx, ry);
   }
   if (scene.translation.type === 'binaural') {
-    const tau = (HEAD_RADIUS / HEAD_C) * sampleRate; // a/c in samples / 표본 단위의 a/c
+    const headC = scene.translation.head === 'medium' ? scene.world.medium.soundSpeed : HEAD_C;
+    const tau = (HEAD_RADIUS / headC) * sampleRate; // a/c in samples / 표본 단위의 a/c
     const latency = Math.ceil(tau);
     const ear = (cosTheta, W, D, g) => {
       // cosTheta: cosine of the angle between the arrival direction and this ear / 도착 방향과 이 귀 사이 각의 코사인
@@ -79,7 +90,7 @@ export function makeTranslation(scene, sampleRate, resources = {}) {
       const alpha = 1.05 + 0.95 * Math.cos(theta * 1.2); // α_min = 0.1 at θ = 150° / θ = 150°에서 α 최소 0.1
       W[2 * g] = alpha; W[2 * g + 1] = 1 - alpha;
     };
-    const beta = (2 * HEAD_C) / HEAD_RADIUS;
+    const beta = (2 * headC) / HEAD_RADIUS;
     const k = 2 * sampleRate;
     const b0 = beta / (k + beta);
     const a1 = (beta - k) / (k + beta);
